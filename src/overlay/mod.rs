@@ -1,0 +1,901 @@
+mod controls;
+mod standalone_popup;
+
+use std::cell::{Cell, RefCell};
+use std::ops::Range;
+use std::rc::Rc;
+
+use gpui_kit::{
+    AnyWindowHandle, App, AppContext, AsyncApp, Bounds, ClipboardItem, Context, Entity,
+    FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, ModifiersChangedEvent,
+    MouseButton, MouseMoveEvent, ParentElement, Pixels, Render, Styled, Subscription, WeakEntity,
+    Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
+    component::v_flex,
+    px, transparent_black,
+};
+use yomichan_gpui::{
+    LookupOutcome, LookupResultsEvent, LookupResultsView, SearchView, char_range_at,
+    snap_byte_offset_to_word_start,
+};
+use yomichan_ipc::PopupAnchor;
+
+use crate::config::{SharedMpvConfig, TrimPopupMode, matches_keybind};
+use crate::config_window::ConfigWindowView;
+use crate::media_mine::{ClipExtractOptions, LookupBackend};
+use crate::mpv_ipc::{MpvClient, MpvCommand, MpvEvent, MpvState};
+use crate::trim_popup::{TrimDoneCallback, TrimPopupRequest, TrimPopupView};
+
+use controls::{render_controls_slot, render_subtitle_pill};
+use standalone_popup::{StandalonePopupView, popup_bounds_for_anchor};
+
+gpui_kit::actions!(
+    yomichan_mpv,
+    [
+        DismissPopup,
+        OpenSearchWindow,
+        ToggleAutoHover,
+        TogglePause,
+        SubSeekPrev,
+        SubSeekNext,
+        SeekBackShort,
+        SeekForwardShort,
+        SeekBackLong,
+        SeekForwardLong,
+        SubDelayEarlier,
+        SubDelayLater,
+        SubDelayReset,
+        ToggleControls,
+        CopySelection,
+    ]
+);
+
+/// Always-on-top transparent GPUI overlay sitting over `mpv` subtitles.
+///
+/// Works as an out-of-process TCP IPC extension for `yomichan-app` (default) or in
+/// standalone local-DB mode.
+pub struct MpvOverlayView {
+    backend: LookupBackend,
+    mpv_client: MpvClient,
+    mpv_state: MpvState,
+    shared_mpv_state: Rc<RefCell<MpvState>>,
+    config: SharedMpvConfig,
+    results_view: Entity<LookupResultsView>,
+    focus_handle: FocusHandle,
+    host_popup_shown: bool,
+    standalone_popup: Option<AnyWindowHandle>,
+    standalone_popup_pinned: Rc<Cell<bool>>,
+    last_anchor: Option<PopupAnchor>,
+    last_bar_bounds: Option<Bounds<Pixels>>,
+    trim_popup: Option<AnyWindowHandle>,
+    config_window: Option<AnyWindowHandle>,
+    paused_by_us: bool,
+    last_hovered_char_start: Option<usize>,
+    last_hovered_term: String,
+    highlight_range: Option<Range<usize>>,
+    is_selecting: bool,
+    last_hover_byte: Option<usize>,
+    selection_anchor: Option<usize>,
+    selection_range: Option<Range<usize>>,
+    lookup_gen: u64,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl MpvOverlayView {
+    pub fn new(
+        backend: LookupBackend,
+        mpv_client: MpvClient,
+        shared_mpv_state: Rc<RefCell<MpvState>>,
+        config: SharedMpvConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let results_view = cx.new(|cx| LookupResultsView::new(window, cx));
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
+
+        let results_sub = cx.subscribe(&results_view, |this, _, ev, cx| match ev {
+            LookupResultsEvent::RecursiveLookup(query) => {
+                this.run_recursive_lookup(query.clone(), cx);
+            }
+            LookupResultsEvent::MineEntry {
+                entry_idx,
+                entry,
+                sentence,
+                mode: _,
+            } => {
+                this.run_mine_entry(*entry_idx, entry.clone(), sentence.clone(), cx);
+            }
+            LookupResultsEvent::OpenInAnki { term } => {
+                if let LookupBackend::Standalone { ycd, .. } = &this.backend {
+                    let ycd = ycd.clone();
+                    let term = term.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            let _ = ycd.0.read().anki().gui_browse_term(&term);
+                        })
+                        .detach();
+                }
+            }
+        });
+
+        let initial_state = shared_mpv_state.borrow().clone();
+
+        Self {
+            backend,
+            mpv_client,
+            mpv_state: initial_state,
+            shared_mpv_state,
+            config,
+            results_view,
+            focus_handle,
+            host_popup_shown: false,
+            standalone_popup: None,
+            standalone_popup_pinned: Rc::new(Cell::new(false)),
+            last_anchor: None,
+            last_bar_bounds: None,
+            trim_popup: None,
+            config_window: None,
+            paused_by_us: false,
+            last_hovered_char_start: None,
+            last_hovered_term: String::new(),
+            highlight_range: None,
+            is_selecting: false,
+            last_hover_byte: None,
+            selection_anchor: None,
+            selection_range: None,
+            lookup_gen: 0,
+            _subscriptions: vec![results_sub],
+        }
+    }
+
+    pub fn handle_mpv_event(&mut self, ev: MpvEvent, cx: &mut Context<Self>) {
+        let changed = self.mpv_state.apply_event(&ev);
+        match ev {
+            MpvEvent::Disconnected => {
+                self.last_hovered_char_start = None;
+                self.highlight_range = None;
+                self.is_selecting = false;
+                self.last_hover_byte = None;
+                self.selection_anchor = None;
+                self.selection_range = None;
+            }
+            MpvEvent::SubText(_) => {
+                self.last_hovered_char_start = None;
+                self.highlight_range = None;
+                self.is_selecting = false;
+                self.last_hover_byte = None;
+                self.selection_anchor = None;
+                self.selection_range = None;
+                self.hide_all_popups(cx);
+            }
+            MpvEvent::Paused(false) => {
+                self.paused_by_us = false;
+                self.hide_all_popups(cx);
+            }
+            MpvEvent::WindowMinimized(true) => {
+                self.hide_all_popups(cx);
+            }
+            _ => {}
+        }
+
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn on_subtitle_hover(
+        &mut self,
+        byte_ix: Option<usize>,
+        event: MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.last_hover_byte = byte_ix;
+
+        if self.is_selecting {
+            if event.pressed_button == Some(MouseButton::Left) {
+                if let Some(byte_ix) = byte_ix {
+                    if let Some(cur) = char_range_at(&self.mpv_state.sub_text, byte_ix) {
+                        let anchor_byte = *self.selection_anchor.get_or_insert(cur.start);
+                        let anchor_span =
+                            char_range_at(&self.mpv_state.sub_text, anchor_byte).unwrap_or(cur.clone());
+                        let start = anchor_span.start.min(cur.start);
+                        let end = anchor_span.end.max(cur.end);
+                        if start < end {
+                            self.selection_range = Some(start..end);
+                            if let Some(slice) = self.mpv_state.sub_text.get(start..end) {
+                                let trimmed = slice.trim();
+                                if !trimmed.is_empty() {
+                                    self.last_hovered_term = trimmed.to_string();
+                                }
+                            }
+                            cx.notify();
+                        }
+                    }
+                }
+                return;
+            }
+            self.is_selecting = false;
+        }
+
+        let cfg = self.config.get();
+        if !cfg.auto_hover && !event.modifiers.shift {
+            if self.host_popup_shown || self.standalone_popup.is_some() {
+                self.hide_unpinned_popups(cx);
+            }
+            return;
+        }
+
+        let Some(byte_ix) = byte_ix else {
+            return;
+        };
+
+        let Some(char_span) = char_range_at(&self.mpv_state.sub_text, byte_ix) else {
+            return;
+        };
+        let snapped_start = snap_byte_offset_to_word_start(&self.mpv_state.sub_text, char_span.start);
+        if self.last_hovered_char_start == Some(snapped_start) {
+            return;
+        }
+        self.last_hovered_char_start = Some(snapped_start);
+
+        let wb = window.window_bounds().get_bounds();
+        self.last_bar_bounds = Some(wb);
+        let anchor = PopupAnchor {
+            word_x: f32::from(wb.origin.x + event.position.x),
+            bar_top_y: f32::from(wb.origin.y),
+            bar_bottom_y: f32::from(wb.origin.y + wb.size.height),
+        };
+        self.last_anchor = Some(anchor);
+
+        if cfg.auto_pause && !self.mpv_state.paused {
+            self.mpv_client.send(MpvCommand::SetPause(true));
+            self.paused_by_us = true;
+        }
+
+        let sentence = self.mpv_state.sub_text.clone();
+        self.lookup_gen = self.lookup_gen.wrapping_add(1);
+        let gen = self.lookup_gen;
+        let backend = self.backend.clone();
+        let prefer_popup = cfg.prefer_popup;
+
+        cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let mut cx = cx.clone();
+            async move {
+                let sentence_bg = sentence.clone();
+                if let LookupBackend::HostIpc(client) = &backend {
+                    let client = client.clone();
+                    let span = cx
+                        .background_executor()
+                        .spawn(async move {
+                            match client.hover_search(
+                                &sentence_bg,
+                                snapped_start,
+                                false,
+                                prefer_popup,
+                                Some(anchor),
+                            ) {
+                                Ok(res) => res,
+                                Err(_) => {
+                                    let tok = hovered_token_at(&sentence_bg, snapped_start);
+                                    if !tok.is_empty() {
+                                        let _ = client.open_search_background(tok);
+                                    }
+                                    (snapped_start, tok.to_string(), tok.len())
+                                }
+                            }
+                        })
+                        .await;
+
+                    let _ = this.update(&mut cx, |this, cx| {
+                        if this.lookup_gen != gen {
+                            return;
+                        }
+                        let (start_byte, matched_text, matched_len) = span;
+                        this.last_hovered_term = if !matched_text.is_empty() {
+                            matched_text
+                        } else {
+                            hovered_token_at(&this.mpv_state.sub_text, start_byte).to_string()
+                        };
+                        this.highlight_range = if matched_len > 0 {
+                            Some(start_byte..(start_byte + matched_len))
+                        } else {
+                            let tok = hovered_token_at(&this.mpv_state.sub_text, start_byte);
+                            if !tok.is_empty() {
+                                Some(start_byte..(start_byte + tok.len()))
+                            } else {
+                                char_range_at(&this.mpv_state.sub_text, start_byte)
+                            }
+                        };
+                        this.host_popup_shown = true;
+                        cx.notify();
+                    });
+                    return;
+                }
+
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { backend.lookup_at(&sentence_bg, snapped_start) })
+                    .await;
+
+                let _ = this.update(&mut cx, |this, cx| {
+                    if this.lookup_gen != gen {
+                        return;
+                    }
+                    if let Ok(Some((char_start, outcome))) = res {
+                        this.last_hovered_term = if !outcome.matched_text.is_empty() {
+                            outcome.matched_text.clone()
+                        } else {
+                            outcome.query.clone()
+                        };
+                        let highlight = if outcome.matched_byte_len > 0 {
+                            Some(char_start..(char_start + outcome.matched_byte_len))
+                        } else {
+                            char_range_at(&this.mpv_state.sub_text, char_start)
+                        };
+                        let show_popup = !outcome.is_empty();
+                        this.highlight_range = highlight;
+                        this.results_view.update(cx, |v, cx| {
+                            v.set_root_result(outcome, Some(sentence), cx);
+                        });
+                        if show_popup {
+                            this.show_standalone_popup(Some(anchor), cx);
+                        } else {
+                            this.hide_all_popups(cx);
+                        }
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn hide_host_popup_if_needed(&mut self, cx: &mut Context<Self>) {
+        if !self.host_popup_shown {
+            return;
+        }
+        self.host_popup_shown = false;
+        if let LookupBackend::HostIpc(client) = &self.backend {
+            let client = client.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = client.hide_popup();
+                })
+                .detach();
+        }
+    }
+
+    fn show_standalone_popup(&mut self, anchor: Option<PopupAnchor>, cx: &mut Context<Self>) {
+        self.standalone_popup_pinned.set(false);
+        let bounds = popup_bounds_for_anchor(anchor, 680.0, 380.0, cx);
+        if let Some(handle) = self.standalone_popup {
+            let mut needs_reposition = false;
+            let ok = handle
+                .update(cx, |_, window, _| {
+                    if anchor.is_some() {
+                        let cur = window.window_bounds().get_bounds().origin;
+                        let dx = (f32::from(cur.x) - f32::from(bounds.origin.x)).abs();
+                        let dy = (f32::from(cur.y) - f32::from(bounds.origin.y)).abs();
+                        if dx > 48.0 || dy > 48.0 {
+                            needs_reposition = true;
+                        }
+                    }
+                    if !needs_reposition {
+                        window.refresh();
+                    }
+                })
+                .is_ok();
+            if ok && !needs_reposition {
+                return;
+            }
+            if let Some(prev) = self.standalone_popup.take() {
+                let _ = prev.update(cx, |_, window, _| window.remove_window());
+            }
+        }
+
+        let opts = WindowOptions {
+            kind: WindowKind::PopUp,
+            focus: false,
+            show: true,
+            window_background: WindowBackgroundAppearance::Opaque,
+            titlebar: None,
+            is_movable: true,
+            is_resizable: true,
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            ..Default::default()
+        };
+
+        self.standalone_popup_pinned.set(false);
+        let pinned = self.standalone_popup_pinned.clone();
+        let results_view = self.results_view.clone();
+        if let Ok((handle, _)) = gpui_kit::open_window(opts, cx, move |_, cx| {
+            cx.new(|_| StandalonePopupView {
+                results_view,
+                pinned,
+            })
+        }) {
+            self.standalone_popup = Some(handle.into());
+        }
+    }
+
+    pub fn hide_unpinned_popups(&mut self, cx: &mut Context<Self>) {
+        if self.host_popup_shown {
+            self.last_hovered_char_start = None;
+            if let LookupBackend::HostIpc(client) = &self.backend {
+                let client = client.clone();
+                cx.background_executor()
+                    .spawn(async move {
+                        let _ = client.hide_popup_if_unpinned();
+                    })
+                    .detach();
+            }
+        }
+
+        if self.standalone_popup.is_some() && !self.standalone_popup_pinned.get() {
+            if let Some(handle) = self.standalone_popup.take() {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            }
+            self.highlight_range = None;
+            self.last_hovered_char_start = None;
+            cx.notify();
+        }
+    }
+
+    pub fn hide_all_popups(&mut self, cx: &mut Context<Self>) {
+        self.standalone_popup_pinned.set(false);
+        self.hide_host_popup_if_needed(cx);
+        if let Some(handle) = self.standalone_popup.take() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+    }
+
+    fn copy_selection(&self, cx: &mut Context<Self>) {
+        let text = self
+            .selection_range
+            .as_ref()
+            .and_then(|r| self.mpv_state.sub_text.get(r.clone()))
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.mpv_state.sub_text.as_str());
+        if !text.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+        }
+    }
+
+    fn dismiss_popup(&mut self, cx: &mut Context<Self>) {
+        let mut changed = false;
+        if self.highlight_range.is_some() {
+            self.highlight_range = None;
+            changed = true;
+        }
+        if self.selection_range.is_some() {
+            self.selection_range = None;
+            changed = true;
+        }
+        self.selection_anchor = None;
+        self.is_selecting = false;
+        self.last_hovered_char_start = None;
+        self.hide_all_popups(cx);
+
+        if self.paused_by_us {
+            self.mpv_client.send(MpvCommand::SetPause(false));
+            self.paused_by_us = false;
+        }
+
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn toggle_pause(&mut self, cx: &mut Context<Self>) {
+        let next_paused = !self.mpv_state.paused;
+        self.mpv_client.send(MpvCommand::SetPause(next_paused));
+        self.mpv_state.paused = next_paused;
+        self.paused_by_us = false;
+        if !next_paused {
+            self.highlight_range = None;
+            self.last_hovered_char_start = None;
+            self.hide_all_popups(cx);
+        }
+        cx.notify();
+    }
+
+    fn sub_seek(&mut self, delta: i32, cx: &mut Context<Self>) {
+        self.mpv_client.send(MpvCommand::SubSeek(delta));
+        self.last_hovered_char_start = None;
+        self.highlight_range = None;
+        self.is_selecting = false;
+        self.selection_anchor = None;
+        self.selection_range = None;
+        self.hide_all_popups(cx);
+        cx.notify();
+    }
+
+    fn seek_relative(&mut self, seconds: f64, cx: &mut Context<Self>) {
+        self.mpv_client.send(MpvCommand::SeekRelative(seconds));
+        self.last_hovered_char_start = None;
+        self.highlight_range = None;
+        self.is_selecting = false;
+        self.selection_anchor = None;
+        self.selection_range = None;
+        self.hide_all_popups(cx);
+        cx.notify();
+    }
+
+    fn shift_sub_delay(&mut self, dir: f64, _cx: &mut Context<Self>) {
+        let step = f64::from(self.config.get().sub_delay_step_ms) / 1000.0;
+        self.mpv_client.send(MpvCommand::AddSubDelay(dir * step));
+    }
+
+    fn reset_sub_delay(&mut self, _cx: &mut Context<Self>) {
+        self.mpv_client.send(MpvCommand::SetSubDelay(0.0));
+    }
+
+    fn toggle_controls(&mut self, cx: &mut Context<Self>) {
+        self.config.update(|c| c.controls_visible = !c.controls_visible);
+        cx.notify();
+    }
+
+    fn default_trim_request(&self) -> TrimPopupRequest {
+        let cfg = self.config.get();
+        let mut state = self.mpv_state.clone();
+        let live_state = self.shared_mpv_state.borrow().clone();
+        if state.time_pos.is_none() {
+            state.time_pos = live_state.time_pos;
+        }
+        if state.active_sub_track.is_none() {
+            state.active_sub_track = live_state.active_sub_track;
+        }
+        let (start_sec, end_sec) = match ClipExtractOptions::from_mpv_state(&state, &cfg) {
+            Some(c) => (c.start_sec, c.end_sec),
+            None => {
+                let pos = state.time_pos.unwrap_or(0.0);
+                ((pos - 1.5).max(0.0), pos + 1.5)
+            }
+        };
+        TrimPopupRequest {
+            entry_idx: None,
+            entry: None,
+            initial_term: self.last_hovered_term.clone(),
+            initial_sentence: state.sub_text.clone(),
+            start_sec,
+            end_sec,
+            mpv_state: state,
+        }
+    }
+
+    pub fn open_trim_popup(&mut self, req: Option<TrimPopupRequest>, cx: &mut Context<Self>) {
+        if !self.mpv_state.paused {
+            self.mpv_client.send(MpvCommand::SetPause(true));
+        }
+
+        if let Some(prev) = self.trim_popup.take() {
+            let _ = prev.update(cx, |_, window, _| window.remove_window());
+        }
+
+        let req = req.unwrap_or_else(|| self.default_trim_request());
+        let anchor = self.last_anchor.or_else(|| {
+            self.last_bar_bounds.map(|b| PopupAnchor {
+                word_x: f32::from(b.origin.x + b.size.width * 0.5),
+                bar_top_y: f32::from(b.origin.y),
+                bar_bottom_y: f32::from(b.origin.y + b.size.height),
+            })
+        });
+        let bounds = popup_bounds_for_anchor(anchor, 600.0, 440.0, cx);
+
+        let opts = WindowOptions {
+            kind: WindowKind::PopUp,
+            focus: true,
+            show: true,
+            window_background: WindowBackgroundAppearance::Opaque,
+            titlebar: None,
+            is_movable: true,
+            is_resizable: true,
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            ..Default::default()
+        };
+
+        let backend = self.backend.clone();
+        let mpv_client = self.mpv_client.clone();
+        let shared_mpv_state = self.shared_mpv_state.clone();
+        let config = self.config.clone();
+        let weak = cx.weak_entity();
+        let on_done: TrimDoneCallback = Rc::new(move |entry_idx, msg, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                if let Some(idx) = entry_idx {
+                    this.results_view
+                        .update(cx, |v, cx| v.set_anki_status(idx, msg, cx));
+                }
+                cx.notify();
+            });
+        });
+
+        if let Ok((handle, _)) = gpui_kit::open_window(opts, cx, move |window, cx| {
+            cx.new(|cx| {
+                TrimPopupView::new(
+                    backend,
+                    mpv_client,
+                    shared_mpv_state,
+                    config,
+                    req,
+                    Some(on_done),
+                    window,
+                    cx,
+                )
+            })
+        }) {
+            self.trim_popup = Some(handle.into());
+        }
+    }
+
+    pub fn open_config_window(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.config_window {
+            if handle
+                .update(cx, |_, window, _| window.activate_window())
+                .is_ok()
+            {
+                return;
+            }
+            self.config_window = None;
+        }
+
+        let bounds = Bounds::centered(None, gpui_kit::size(px(490.0), px(540.0)), cx);
+        let opts = WindowOptions {
+            kind: WindowKind::PopUp,
+            focus: true,
+            show: true,
+            window_background: WindowBackgroundAppearance::Opaque,
+            titlebar: None,
+            is_movable: true,
+            is_resizable: true,
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            ..Default::default()
+        };
+
+        let config = self.config.clone();
+        let mpv_client = self.mpv_client.clone();
+        let weak = cx.weak_entity();
+        let on_changed: Rc<dyn Fn(&mut App)> = Rc::new(move |cx| {
+            let _ = weak.update(cx, |_, cx| cx.notify());
+        });
+
+        if let Ok((handle, _)) = gpui_kit::open_window(opts, cx, move |window, cx| {
+            cx.new(|cx| ConfigWindowView::new(config, mpv_client, on_changed, window, cx))
+        }) {
+            self.config_window = Some(handle.into());
+        }
+    }
+
+    fn run_recursive_lookup(&mut self, query: String, cx: &mut Context<Self>) {
+        let backend = self.backend.clone();
+        cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let mut cx = cx.clone();
+            async move {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { backend.lookup_query(&query) })
+                    .await;
+                if let Ok(outcome) = res {
+                    let _ = this.update(&mut cx, |this, cx| {
+                        this.results_view
+                            .update(cx, |v, cx| v.push_recursive_result(outcome, cx));
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn run_mine_entry(
+        &mut self,
+        entry_idx: usize,
+        entry: yomichan_rs::TermDictionaryEntry,
+        sentence: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let cfg = self.config.get();
+        if cfg.trim_popup_mode == TrimPopupMode::Always {
+            let mut req = self.default_trim_request();
+            req.entry_idx = Some(entry_idx);
+            let term = entry
+                .headwords
+                .first()
+                .map(|hw| hw.term.clone())
+                .unwrap_or_default();
+            req.entry = Some(entry);
+            req.initial_term = term;
+            if let Some(s) = sentence {
+                req.initial_sentence = s;
+            }
+            self.open_trim_popup(Some(req), cx);
+            return;
+        }
+
+        let backend = self.backend.clone();
+        let mpv_state = self.mpv_state.clone();
+        cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let mut cx = cx.clone();
+            async move {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        backend.mine_entry(&entry, sentence.as_deref(), &mpv_state, &cfg, None)
+                    })
+                    .await;
+                let msg = match res {
+                    Ok(status) => status,
+                    Err(err) => format!("Err: {err}"),
+                };
+                let _ = this.update(&mut cx, |this, cx| {
+                    this.results_view
+                        .update(cx, |v, cx| v.set_anki_status(entry_idx, msg, cx));
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn open_search_window(&self, cx: &mut App) {
+        let initial_query = if !self.last_hovered_term.is_empty() {
+            self.last_hovered_term.clone()
+        } else {
+            self.results_view
+                .read(cx)
+                .current()
+                .map(LookupOutcome::clone)
+                .and_then(|o| {
+                    if !o.matched_text.is_empty() {
+                        Some(o.matched_text)
+                    } else if !o.query.is_empty() {
+                        Some(o.query)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_default()
+        };
+
+        match &self.backend {
+            LookupBackend::HostIpc(client) => {
+                let _ = client.open_search(initial_query);
+            }
+            LookupBackend::Standalone { ycd, drafts } => {
+                let ycd = ycd.clone();
+                let drafts = drafts.clone();
+                let bounds = Bounds::centered(None, gpui_kit::size(px(760.0), px(640.0)), cx);
+                let options = WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                };
+
+                let _ = gpui_kit::open_window(options, cx, move |window, cx| {
+                    let view =
+                        cx.new(|cx| SearchView::new(ycd, window, cx).with_drafts(drafts, cx));
+                    if !initial_query.is_empty() {
+                        view.update(cx, |v, cx| v.search_immediately(initial_query, window, cx));
+                    }
+                    view
+                });
+            }
+        }
+    }
+}
+
+impl Render for MpvOverlayView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.last_bar_bounds = Some(window.window_bounds().get_bounds());
+        let cfg = self.config.get();
+        let subtitle_pill = render_subtitle_pill(self, &cfg, cx);
+        let controls_slot = render_controls_slot(self, &cfg, cx);
+
+        let root = v_flex()
+            .id("mpv-overlay-root")
+            .track_focus(&self.focus_handle)
+            .key_context("MpvOverlay")
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    window.focus(&this.focus_handle, cx);
+                }),
+            )
+            .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, _, cx| {
+                if !ev.modifiers.shift && !this.config.get().auto_hover {
+                    this.hide_unpinned_popups(cx);
+                }
+            }))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                let cfg = this.config.get();
+                if cfg.trim_popup_mode != TrimPopupMode::Never
+                    && matches_keybind(ev, &cfg.trim_popup_keybind)
+                {
+                    this.open_trim_popup(None, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &DismissPopup, _, cx| {
+                this.dismiss_popup(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleAutoHover, _, cx| {
+                this.config.update(|c| c.auto_hover = !c.auto_hover);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &OpenSearchWindow, _, cx| {
+                this.open_search_window(cx);
+            }))
+            .on_action(cx.listener(|this, _: &TogglePause, _, cx| {
+                this.toggle_pause(cx);
+            }))
+            .on_action(cx.listener(|this, _: &SubSeekPrev, _, cx| {
+                this.sub_seek(-1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SubSeekNext, _, cx| {
+                this.sub_seek(1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SeekBackShort, _, cx| {
+                this.seek_relative(-5.0, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SeekForwardShort, _, cx| {
+                this.seek_relative(5.0, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SeekBackLong, _, cx| {
+                this.seek_relative(-60.0, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SeekForwardLong, _, cx| {
+                this.seek_relative(60.0, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SubDelayEarlier, _, cx| {
+                this.shift_sub_delay(-1.0, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SubDelayLater, _, cx| {
+                this.shift_sub_delay(1.0, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SubDelayReset, _, cx| {
+                this.reset_sub_delay(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleControls, _, cx| {
+                this.toggle_controls(cx);
+            }))
+            .on_action(cx.listener(|this, _: &CopySelection, _, cx| {
+                this.copy_selection(cx);
+            }))
+            .size_full()
+            .justify_end()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .bg(transparent_black());
+
+        root.child(
+            v_flex()
+                .items_center()
+                .gap_1()
+                .child(subtitle_pill)
+                .child(controls_slot),
+        )
+    }
+}
+
+fn hovered_token_at(text: &str, start_byte: usize) -> &str {
+    let Some(rest) = text.get(start_byte..) else {
+        return "";
+    };
+    let mut end = 0usize;
+    for (idx, ch) in rest.char_indices() {
+        if idx == 0 {
+            if ch.is_alphanumeric() {
+                end = ch.len_utf8();
+                // Single char slice for CJK/Kana if not Latin/alphabetic run
+                if ch as u32 >= 0x3000 {
+                    break;
+                }
+            } else {
+                break;
+            }
+        } else if ch.is_alphanumeric() && (ch as u32) < 0x3000 {
+            end = idx + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    &rest[..end]
+}

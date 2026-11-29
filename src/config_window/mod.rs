@@ -1,0 +1,98 @@
+mod sections;
+
+use std::rc::Rc;
+
+use gpui_kit::{
+    App, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
+    Render, Styled, Window,
+    component::{ActiveTheme, scroll::ScrollableElement, v_flex},
+};
+
+use crate::config::{SharedMpvConfig, format_keybind};
+use crate::mpv_ipc::MpvClient;
+
+use sections::{
+    render_header, render_media_section, render_playback_section, render_trim_section,
+};
+
+/// Overlay settings window (`mpv_config.json`) opened from the subtitle bar's gear button.
+pub struct ConfigWindowView {
+    config: SharedMpvConfig,
+    mpv_client: MpvClient,
+    recording_keybind: bool,
+    focus_handle: FocusHandle,
+    on_changed: Rc<dyn Fn(&mut App)>,
+}
+
+impl ConfigWindowView {
+    pub fn new(
+        config: SharedMpvConfig,
+        mpv_client: MpvClient,
+        on_changed: Rc<dyn Fn(&mut App)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
+        Self {
+            config,
+            mpv_client,
+            recording_keybind: false,
+            focus_handle,
+            on_changed,
+        }
+    }
+
+    fn apply_update(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut crate::config::MpvConfig)) {
+        self.config.update(f);
+        (self.on_changed)(cx);
+        cx.notify();
+    }
+
+    fn handle_key_down(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        if !self.recording_keybind {
+            return;
+        }
+        if ev.keystroke.key.eq_ignore_ascii_case("escape") {
+            self.recording_keybind = false;
+            cx.notify();
+            return;
+        }
+        if let Some(spec) = format_keybind(ev) {
+            self.recording_keybind = false;
+            self.apply_update(cx, |cfg| cfg.trim_popup_keybind = spec);
+        }
+    }
+}
+
+impl Render for ConfigWindowView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let cfg = self.config.get();
+
+        v_flex()
+            .id("mpv-config-window-root")
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                this.handle_key_down(ev, cx);
+            }))
+            .size_full()
+            .bg(theme.background)
+            .border_1()
+            .border_color(theme.border)
+            .p_3()
+            .gap_2()
+            .child(render_header(&theme))
+            .child(
+                v_flex()
+                    .id("mpv-config-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .gap_2()
+                    .child(render_trim_section(self, &cfg, &theme, cx))
+                    .child(render_media_section(&cfg, &theme, cx))
+                    .child(render_playback_section(&cfg, &theme, cx)),
+            )
+    }
+}
