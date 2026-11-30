@@ -8,7 +8,7 @@ use std::time::Duration;
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, AsyncApp, Bounds, ClipboardItem, Context, FocusHandle,
     InteractiveElement, IntoElement, KeyDownEvent, ModifiersChangedEvent, MouseButton,
-    MouseMoveEvent, ParentElement, Pixels, Render, Styled, Task, WeakEntity, Window,
+    MouseMoveEvent, ParentElement, Pixels, Point, Render, Styled, Task, WeakEntity, Window,
     WindowBackgroundAppearance, WindowBounds, WindowId, WindowKind, WindowOptions,
     component::v_flex,
     px, transparent_black,
@@ -48,6 +48,23 @@ gpui_kit::actions!(
     ]
 );
 
+#[cfg(target_os = "macos")]
+fn is_shift_key_down() -> bool {
+    extern "C" {
+        fn CGEventSourceFlagsState(state_id: i32) -> u64;
+    }
+    const K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE: i32 = 0;
+    const K_CG_EVENT_FLAG_MASK_SHIFT: u64 = 0x0002_0000;
+    // SAFETY: Read-only CoreGraphics query for current session modifier flags.
+    let flags = unsafe { CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE) };
+    (flags & K_CG_EVENT_FLAG_MASK_SHIFT) != 0
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_shift_key_down() -> bool {
+    false
+}
+
 /// Always-on-top transparent GPUI overlay sitting over `mpv` subtitles.
 ///
 /// Works as an out-of-process TCP IPC extension for `yomichan-app` (default) or in
@@ -72,6 +89,9 @@ pub struct MpvOverlayView {
     highlight_range: Option<Range<usize>>,
     is_selecting: bool,
     last_hover_byte: Option<usize>,
+    last_hover_pos: Option<Point<Pixels>>,
+    last_observed_shift: bool,
+    shift_watch_task: Option<Task<()>>,
     selection_anchor: Option<usize>,
     selection_range: Option<Range<usize>>,
     lookup_gen: u64,
@@ -112,6 +132,9 @@ impl MpvOverlayView {
             highlight_range: None,
             is_selecting: false,
             last_hover_byte: None,
+            last_hover_pos: None,
+            last_observed_shift: false,
+            shift_watch_task: None,
             selection_anchor: None,
             selection_range: None,
             lookup_gen: 0,
@@ -128,19 +151,23 @@ impl MpvOverlayView {
         match ev {
             MpvEvent::Disconnected => {
                 self.hover_task.take();
+                self.shift_watch_task.take();
                 self.last_hovered_char_start = None;
                 self.highlight_range = None;
                 self.is_selecting = false;
                 self.last_hover_byte = None;
+                self.last_hover_pos = None;
                 self.selection_anchor = None;
                 self.selection_range = None;
             }
             MpvEvent::SubText(_) => {
                 self.hover_task.take();
+                self.shift_watch_task.take();
                 self.last_hovered_char_start = None;
                 self.highlight_range = None;
                 self.is_selecting = false;
                 self.last_hover_byte = None;
+                self.last_hover_pos = None;
                 self.selection_anchor = None;
                 self.selection_range = None;
                 self.hide_all_popups(cx);
@@ -168,7 +195,11 @@ impl MpvOverlayView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let wb = window.window_bounds().get_bounds();
+        self.last_bar_bounds = Some(wb);
         self.last_hover_byte = byte_ix;
+        self.last_hover_pos = byte_ix.map(|_| event.position);
+        self.sync_shift_watcher(cx);
 
         if self.is_selecting {
             if event.pressed_button == Some(MouseButton::Left) {
@@ -197,8 +228,11 @@ impl MpvOverlayView {
         }
 
         let cfg = self.config.get();
-        if !cfg.auto_hover && !event.modifiers.shift {
+        let shift_down = event.modifiers.shift || is_shift_key_down();
+        self.last_observed_shift = shift_down;
+        if !cfg.auto_hover && !shift_down {
             self.hover_task.take();
+            self.last_hovered_char_start = None;
             if self.host_popup_shown || self.popup.is_open() {
                 self.hide_unpinned_popups(cx);
             }
@@ -210,6 +244,77 @@ impl MpvOverlayView {
             return;
         };
 
+        self.trigger_hover_lookup(byte_ix, event.position, wb, 25, cx);
+    }
+
+    fn sync_shift_watcher(&mut self, cx: &mut Context<Self>) {
+        if !cfg!(target_os = "macos")
+            || self.last_hover_byte.is_none()
+            || self.config.get().auto_hover
+        {
+            self.shift_watch_task.take();
+            return;
+        }
+        if self.shift_watch_task.is_some() {
+            return;
+        }
+        self.last_observed_shift = is_shift_key_down();
+        self.shift_watch_task = Some(cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let mut cx = cx.clone();
+            async move {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(20))
+                        .await;
+                    let shift_now = is_shift_key_down();
+                    let keep_watching = this
+                        .update(&mut cx, |this, cx| {
+                            if this.last_hover_byte.is_none() || this.config.get().auto_hover {
+                                this.shift_watch_task = None;
+                                return false;
+                            }
+                            if shift_now != this.last_observed_shift {
+                                this.handle_shift_state_change(shift_now, None, cx);
+                            }
+                            true
+                        })
+                        .unwrap_or(false);
+                    if !keep_watching {
+                        break;
+                    }
+                }
+            }
+        }));
+    }
+
+    fn handle_shift_state_change(
+        &mut self,
+        shift_down: bool,
+        wb: Option<Bounds<Pixels>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.last_observed_shift = shift_down;
+        if shift_down {
+            if let (Some(byte_ix), Some(pos), Some(wb)) =
+                (self.last_hover_byte, self.last_hover_pos, wb.or(self.last_bar_bounds))
+            {
+                self.trigger_hover_lookup(byte_ix, pos, wb, 0, cx);
+            }
+        } else if !self.config.get().auto_hover {
+            self.hover_task.take();
+            self.last_hovered_char_start = None;
+            self.hide_unpinned_popups(cx);
+        }
+    }
+
+    fn trigger_hover_lookup(
+        &mut self,
+        byte_ix: usize,
+        pos: Point<Pixels>,
+        wb: Bounds<Pixels>,
+        debounce_ms: u64,
+        cx: &mut Context<Self>,
+    ) {
         let Some(char_span) = char_range_at(&self.mpv_state.sub_text, byte_ix) else {
             self.hover_task.take();
             return;
@@ -220,15 +325,15 @@ impl MpvOverlayView {
         }
         self.last_hovered_char_start = Some(snapped_start);
 
-        let wb = window.window_bounds().get_bounds();
         self.last_bar_bounds = Some(wb);
         let anchor = PopupAnchor {
-            x: f32::from(wb.origin.x + event.position.x),
+            x: f32::from(wb.origin.x + pos.x),
             top_y: f32::from(wb.origin.y),
             bottom_y: f32::from(wb.origin.y + wb.size.height),
         };
         self.last_anchor = Some(anchor);
 
+        let cfg = self.config.get();
         if cfg.auto_pause && !self.mpv_state.paused {
             self.mpv_client.send(MpvCommand::SetPause(true));
             self.paused_by_us = true;
@@ -244,9 +349,11 @@ impl MpvOverlayView {
         self.hover_task = Some(cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let mut cx = cx.clone();
             async move {
-                cx.background_executor()
-                    .timer(Duration::from_millis(25))
-                    .await;
+                if debounce_ms > 0 {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(debounce_ms))
+                        .await;
+                }
                 let sentence_bg = sentence.clone();
                 if let LookupBackend::HostIpc(client) = &backend {
                     let client = client.clone();
@@ -437,6 +544,9 @@ impl MpvOverlayView {
 
     fn dismiss_popup(&mut self, cx: &mut Context<Self>) {
         self.hover_task.take();
+        self.shift_watch_task.take();
+        self.last_hover_byte = None;
+        self.last_hover_pos = None;
         let mut changed = false;
         if self.highlight_range.is_some() {
             self.highlight_range = None;
@@ -742,10 +852,12 @@ impl Render for MpvOverlayView {
                     window.focus(&this.focus_handle, cx);
                 }),
             )
-            .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, _, cx| {
-                if !ev.modifiers.shift && !this.config.get().auto_hover {
-                    this.hide_unpinned_popups(cx);
-                }
+            .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, window, cx| {
+                this.handle_shift_state_change(
+                    ev.modifiers.shift,
+                    Some(window.window_bounds().get_bounds()),
+                    cx,
+                );
             }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 let cfg = this.config.get();
