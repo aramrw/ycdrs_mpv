@@ -268,10 +268,14 @@ fn main() -> anyhow::Result<()> {
 
         {
             let slot = overlay_slot.clone();
-            cx.on_window_closed(move |_cx, closed_id| {
+            cx.on_window_closed(move |cx, closed_id| {
                 if let Ok(mut guard) = slot.try_borrow_mut() {
-                    if guard.as_ref().is_some_and(|(h, _)| h.window_id() == closed_id) {
-                        *guard = None;
+                    if let Some((handle, view)) = guard.as_ref() {
+                        if handle.window_id() == closed_id {
+                            *guard = None;
+                        } else {
+                            view.read(cx).on_window_closed(closed_id);
+                        }
                     }
                 }
             })

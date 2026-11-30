@@ -1,22 +1,21 @@
 mod controls;
-mod standalone_popup;
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext, AsyncApp, Bounds, ClipboardItem, Context, Entity,
-    FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, ModifiersChangedEvent,
-    MouseButton, MouseMoveEvent, ParentElement, Pixels, Render, Styled, Subscription, Task,
-    WeakEntity, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
+    AnyWindowHandle, App, AppContext, AsyncApp, Bounds, ClipboardItem, Context, FocusHandle,
+    InteractiveElement, IntoElement, KeyDownEvent, ModifiersChangedEvent, MouseButton,
+    MouseMoveEvent, ParentElement, Pixels, Render, Styled, Task, WeakEntity, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowId, WindowKind, WindowOptions,
     component::v_flex,
     px, transparent_black,
 };
 use yomichan_gpui::{
-    LookupOutcome, LookupResultsEvent, LookupResultsView, SearchView, char_range_at,
-    snap_byte_offset_to_word_start,
+    LookupOutcome, PopupCallbacks, PopupController, SearchView, SharedUiSettings, char_range_at,
+    default_ui_settings_path, popup_bounds_for_anchor, snap_byte_offset_to_word_start,
 };
 use yomichan_ipc::PopupAnchor;
 
@@ -27,7 +26,6 @@ use crate::mpv_ipc::{MpvClient, MpvCommand, MpvEvent, MpvState};
 use crate::trim_popup::{TrimDoneCallback, TrimPopupRequest, TrimPopupView};
 
 use controls::{render_controls_slot, render_subtitle_pill};
-use standalone_popup::{StandalonePopupView, popup_bounds_for_anchor};
 
 gpui_kit::actions!(
     yomichan_mpv,
@@ -60,11 +58,10 @@ pub struct MpvOverlayView {
     mpv_state: MpvState,
     shared_mpv_state: Rc<RefCell<MpvState>>,
     config: SharedMpvConfig,
-    results_view: Entity<LookupResultsView>,
+    ui_settings: SharedUiSettings,
+    popup: PopupController,
     focus_handle: FocusHandle,
     host_popup_shown: bool,
-    standalone_popup: Option<AnyWindowHandle>,
-    standalone_popup_pinned: Rc<Cell<bool>>,
     last_anchor: Option<PopupAnchor>,
     last_bar_bounds: Option<Bounds<Pixels>>,
     trim_popup: Option<AnyWindowHandle>,
@@ -79,7 +76,6 @@ pub struct MpvOverlayView {
     selection_range: Option<Range<usize>>,
     lookup_gen: u64,
     hover_task: Option<Task<()>>,
-    _subscriptions: Vec<Subscription>,
 }
 
 impl MpvOverlayView {
@@ -91,35 +87,9 @@ impl MpvOverlayView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let results_view = cx.new(|cx| LookupResultsView::new(window, cx));
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
-
-        let results_sub = cx.subscribe(&results_view, |this, _, ev, cx| match ev {
-            LookupResultsEvent::RecursiveLookup(query) => {
-                this.run_recursive_lookup(query.clone(), cx);
-            }
-            LookupResultsEvent::MineEntry {
-                entry_idx,
-                entry,
-                sentence,
-                mode: _,
-            } => {
-                this.run_mine_entry(*entry_idx, entry.clone(), sentence.clone(), cx);
-            }
-            LookupResultsEvent::OpenInAnki { term } => {
-                if let LookupBackend::Standalone { ycd, .. } = &this.backend {
-                    let ycd = ycd.clone();
-                    let term = term.clone();
-                    cx.background_executor()
-                        .spawn(async move {
-                            let _ = ycd.0.read().anki().gui_browse_term(&term);
-                        })
-                        .detach();
-                }
-            }
-        });
-
+        let ui_settings = SharedUiSettings::load_or_default(default_ui_settings_path());
         let initial_state = shared_mpv_state.borrow().clone();
 
         Self {
@@ -128,11 +98,10 @@ impl MpvOverlayView {
             mpv_state: initial_state,
             shared_mpv_state,
             config,
-            results_view,
+            ui_settings,
+            popup: PopupController::new(),
             focus_handle,
             host_popup_shown: false,
-            standalone_popup: None,
-            standalone_popup_pinned: Rc::new(Cell::new(false)),
             last_anchor: None,
             last_bar_bounds: None,
             trim_popup: None,
@@ -147,8 +116,11 @@ impl MpvOverlayView {
             selection_range: None,
             lookup_gen: 0,
             hover_task: None,
-            _subscriptions: vec![results_sub],
         }
+    }
+
+    pub fn on_window_closed(&self, closed_id: WindowId) {
+        self.popup.on_window_closed(closed_id);
     }
 
     pub fn handle_mpv_event(&mut self, ev: MpvEvent, cx: &mut Context<Self>) {
@@ -227,7 +199,7 @@ impl MpvOverlayView {
         let cfg = self.config.get();
         if !cfg.auto_hover && !event.modifiers.shift {
             self.hover_task.take();
-            if self.host_popup_shown || self.standalone_popup.is_some() {
+            if self.host_popup_shown || self.popup.is_open() {
                 self.hide_unpinned_popups(cx);
             }
             return;
@@ -251,9 +223,9 @@ impl MpvOverlayView {
         let wb = window.window_bounds().get_bounds();
         self.last_bar_bounds = Some(wb);
         let anchor = PopupAnchor {
-            word_x: f32::from(wb.origin.x + event.position.x),
-            bar_top_y: f32::from(wb.origin.y),
-            bar_bottom_y: f32::from(wb.origin.y + wb.size.height),
+            x: f32::from(wb.origin.x + event.position.x),
+            top_y: f32::from(wb.origin.y),
+            bottom_y: f32::from(wb.origin.y + wb.size.height),
         };
         self.last_anchor = Some(anchor);
 
@@ -281,13 +253,23 @@ impl MpvOverlayView {
                     let span = cx
                         .background_executor()
                         .spawn(async move {
-                            match client.hover_search(
-                                &sentence_bg,
-                                snapped_start,
-                                false,
-                                prefer_popup,
-                                Some(anchor),
-                            ) {
+                            let rpc = if prefer_popup {
+                                client.show_popup(
+                                    &sentence_bg,
+                                    Some(snapped_start),
+                                    Some(sentence_bg.clone()),
+                                    Some(anchor),
+                                )
+                            } else {
+                                client.hover_search(
+                                    &sentence_bg,
+                                    snapped_start,
+                                    false,
+                                    false,
+                                    Some(anchor),
+                                )
+                            };
+                            match rpc {
                                 Ok(res) => res,
                                 Err(_) => {
                                     let tok = hovered_token_at(&sentence_bg, snapped_start);
@@ -348,11 +330,8 @@ impl MpvOverlayView {
                         };
                         let show_popup = !outcome.is_empty();
                         this.highlight_range = highlight;
-                        this.results_view.update(cx, |v, cx| {
-                            v.set_root_result(outcome, Some(sentence), cx);
-                        });
                         if show_popup {
-                            this.show_standalone_popup(Some(anchor), cx);
+                            this.show_standalone_popup(outcome, Some(sentence), Some(anchor), cx);
                         } else {
                             this.hide_all_popups(cx);
                         }
@@ -378,57 +357,41 @@ impl MpvOverlayView {
         }
     }
 
-    fn show_standalone_popup(&mut self, anchor: Option<PopupAnchor>, cx: &mut Context<Self>) {
-        self.standalone_popup_pinned.set(false);
-        let bounds = popup_bounds_for_anchor(anchor, 680.0, 380.0, cx);
-        if let Some(handle) = self.standalone_popup {
-            let mut needs_reposition = false;
-            let ok = handle
-                .update(cx, |_, window, _| {
-                    if anchor.is_some() {
-                        let cur = window.window_bounds().get_bounds().origin;
-                        let dx = (f32::from(cur.x) - f32::from(bounds.origin.x)).abs();
-                        let dy = (f32::from(cur.y) - f32::from(bounds.origin.y)).abs();
-                        if dx > 48.0 || dy > 48.0 {
-                            needs_reposition = true;
-                        }
-                    }
-                    if !needs_reposition {
-                        window.refresh();
-                    }
-                })
-                .is_ok();
-            if ok && !needs_reposition {
-                return;
-            }
-            if let Some(prev) = self.standalone_popup.take() {
-                let _ = prev.update(cx, |_, window, _| window.remove_window());
-            }
-        }
-
-        let opts = WindowOptions {
-            kind: WindowKind::PopUp,
-            focus: false,
-            show: true,
-            window_background: WindowBackgroundAppearance::Opaque,
-            titlebar: None,
-            is_movable: true,
-            is_resizable: true,
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            ..Default::default()
+    fn show_standalone_popup(
+        &mut self,
+        outcome: LookupOutcome,
+        sentence: Option<String>,
+        anchor: Option<PopupAnchor>,
+        cx: &mut Context<Self>,
+    ) {
+        let LookupBackend::Standalone { ycd, drafts } = &self.backend else {
+            return;
         };
-
-        self.standalone_popup_pinned.set(false);
-        let pinned = self.standalone_popup_pinned.clone();
-        let results_view = self.results_view.clone();
-        if let Ok((handle, _)) = gpui_kit::open_window(opts, cx, move |_, cx| {
-            cx.new(|_| StandalonePopupView {
-                results_view,
-                pinned,
-            })
-        }) {
-            self.standalone_popup = Some(handle.into());
-        }
+        let weak_open = cx.weak_entity();
+        let weak_mine = cx.weak_entity();
+        let callbacks = PopupCallbacks {
+            on_open_search: Some(Rc::new(move |query, cx| {
+                let _ = weak_open.update(cx, |this, cx| {
+                    this.open_search_window_with_query(query, cx);
+                });
+            })),
+            on_drafts_changed: None,
+            on_mine_entry: Some(Rc::new(move |entry_idx, entry, sentence, _mode, _, cx| {
+                let _ = weak_mine.update(cx, |this, cx| {
+                    this.run_mine_entry(entry_idx, entry, sentence, cx);
+                });
+            })),
+        };
+        self.popup.show_or_update(
+            ycd,
+            drafts,
+            &self.ui_settings,
+            &callbacks,
+            outcome,
+            sentence,
+            anchor,
+            cx,
+        );
     }
 
     pub fn hide_unpinned_popups(&mut self, cx: &mut Context<Self>) {
@@ -444,22 +407,20 @@ impl MpvOverlayView {
             }
         }
 
-        if self.standalone_popup.is_some() && !self.standalone_popup_pinned.get() {
-            if let Some(handle) = self.standalone_popup.take() {
-                let _ = handle.update(cx, |_, window, _| window.remove_window());
+        let was_open = self.popup.is_open();
+        if was_open {
+            self.popup.hide(false, cx);
+            if !self.popup.is_open() {
+                self.highlight_range = None;
+                self.last_hovered_char_start = None;
+                cx.notify();
             }
-            self.highlight_range = None;
-            self.last_hovered_char_start = None;
-            cx.notify();
         }
     }
 
     pub fn hide_all_popups(&mut self, cx: &mut Context<Self>) {
-        self.standalone_popup_pinned.set(false);
         self.hide_host_popup_if_needed(cx);
-        if let Some(handle) = self.standalone_popup.take() {
-            let _ = handle.update(cx, |_, window, _| window.remove_window());
-        }
+        self.popup.hide(true, cx);
     }
 
     fn copy_selection(&self, cx: &mut Context<Self>) {
@@ -591,9 +552,9 @@ impl MpvOverlayView {
         let req = req.unwrap_or_else(|| self.default_trim_request());
         let anchor = self.last_anchor.or_else(|| {
             self.last_bar_bounds.map(|b| PopupAnchor {
-                word_x: f32::from(b.origin.x + b.size.width * 0.5),
-                bar_top_y: f32::from(b.origin.y),
-                bar_bottom_y: f32::from(b.origin.y + b.size.height),
+                x: f32::from(b.origin.x + b.size.width * 0.5),
+                top_y: f32::from(b.origin.y),
+                bottom_y: f32::from(b.origin.y + b.size.height),
             })
         });
         let bounds = popup_bounds_for_anchor(anchor, 600.0, 440.0, cx);
@@ -618,8 +579,7 @@ impl MpvOverlayView {
         let on_done: TrimDoneCallback = Rc::new(move |entry_idx, msg, cx| {
             let _ = weak.update(cx, |this, cx| {
                 if let Some(idx) = entry_idx {
-                    this.results_view
-                        .update(cx, |v, cx| v.set_anki_status(idx, msg, cx));
+                    this.popup.set_anki_status(idx, msg, cx);
                 }
                 cx.notify();
             });
@@ -681,26 +641,6 @@ impl MpvOverlayView {
         }
     }
 
-    fn run_recursive_lookup(&mut self, query: String, cx: &mut Context<Self>) {
-        let backend = self.backend.clone();
-        cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let mut cx = cx.clone();
-            async move {
-                let res = cx
-                    .background_executor()
-                    .spawn(async move { backend.lookup_query(&query) })
-                    .await;
-                if let Ok(outcome) = res {
-                    let _ = this.update(&mut cx, |this, cx| {
-                        this.results_view
-                            .update(cx, |v, cx| v.push_recursive_result(outcome, cx));
-                    });
-                }
-            }
-        })
-        .detach();
-    }
-
     fn run_mine_entry(
         &mut self,
         entry_idx: usize,
@@ -742,8 +682,7 @@ impl MpvOverlayView {
                     Err(err) => format!("Err: {err}"),
                 };
                 let _ = this.update(&mut cx, |this, cx| {
-                    this.results_view
-                        .update(cx, |v, cx| v.set_anki_status(entry_idx, msg, cx));
+                    this.popup.set_anki_status(entry_idx, msg, cx);
                 });
             }
         })
@@ -754,22 +693,12 @@ impl MpvOverlayView {
         let initial_query = if !self.last_hovered_term.is_empty() {
             self.last_hovered_term.clone()
         } else {
-            self.results_view
-                .read(cx)
-                .current()
-                .map(LookupOutcome::clone)
-                .and_then(|o| {
-                    if !o.matched_text.is_empty() {
-                        Some(o.matched_text)
-                    } else if !o.query.is_empty() {
-                        Some(o.query)
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or_default()
+            self.popup.current_query(cx).unwrap_or_default()
         };
+        self.open_search_window_with_query(initial_query, cx);
+    }
 
+    fn open_search_window_with_query(&self, initial_query: String, cx: &mut App) {
         match &self.backend {
             LookupBackend::HostIpc(client) => {
                 let _ = client.open_search(initial_query);
