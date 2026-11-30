@@ -4,12 +4,13 @@ mod standalone_popup;
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, AsyncApp, Bounds, ClipboardItem, Context, Entity,
     FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, ModifiersChangedEvent,
-    MouseButton, MouseMoveEvent, ParentElement, Pixels, Render, Styled, Subscription, WeakEntity,
-    Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
+    MouseButton, MouseMoveEvent, ParentElement, Pixels, Render, Styled, Subscription, Task,
+    WeakEntity, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
     component::v_flex,
     px, transparent_black,
 };
@@ -77,6 +78,7 @@ pub struct MpvOverlayView {
     selection_anchor: Option<usize>,
     selection_range: Option<Range<usize>>,
     lookup_gen: u64,
+    hover_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -144,6 +146,7 @@ impl MpvOverlayView {
             selection_anchor: None,
             selection_range: None,
             lookup_gen: 0,
+            hover_task: None,
             _subscriptions: vec![results_sub],
         }
     }
@@ -152,6 +155,7 @@ impl MpvOverlayView {
         let changed = self.mpv_state.apply_event(&ev);
         match ev {
             MpvEvent::Disconnected => {
+                self.hover_task.take();
                 self.last_hovered_char_start = None;
                 self.highlight_range = None;
                 self.is_selecting = false;
@@ -160,6 +164,7 @@ impl MpvOverlayView {
                 self.selection_range = None;
             }
             MpvEvent::SubText(_) => {
+                self.hover_task.take();
                 self.last_hovered_char_start = None;
                 self.highlight_range = None;
                 self.is_selecting = false;
@@ -169,6 +174,7 @@ impl MpvOverlayView {
                 self.hide_all_popups(cx);
             }
             MpvEvent::Paused(false) => {
+                self.hover_task.take();
                 self.paused_by_us = false;
                 self.hide_all_popups(cx);
             }
@@ -220,6 +226,7 @@ impl MpvOverlayView {
 
         let cfg = self.config.get();
         if !cfg.auto_hover && !event.modifiers.shift {
+            self.hover_task.take();
             if self.host_popup_shown || self.standalone_popup.is_some() {
                 self.hide_unpinned_popups(cx);
             }
@@ -227,10 +234,12 @@ impl MpvOverlayView {
         }
 
         let Some(byte_ix) = byte_ix else {
+            self.hover_task.take();
             return;
         };
 
         let Some(char_span) = char_range_at(&self.mpv_state.sub_text, byte_ix) else {
+            self.hover_task.take();
             return;
         };
         let snapped_start = snap_byte_offset_to_word_start(&self.mpv_state.sub_text, char_span.start);
@@ -254,14 +263,18 @@ impl MpvOverlayView {
         }
 
         let sentence = self.mpv_state.sub_text.clone();
+        self.hover_task.take();
         self.lookup_gen = self.lookup_gen.wrapping_add(1);
         let gen = self.lookup_gen;
         let backend = self.backend.clone();
         let prefer_popup = cfg.prefer_popup;
 
-        cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+        self.hover_task = Some(cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let mut cx = cx.clone();
             async move {
+                cx.background_executor()
+                    .timer(Duration::from_millis(25))
+                    .await;
                 let sentence_bg = sentence.clone();
                 if let LookupBackend::HostIpc(client) = &backend {
                     let client = client.clone();
@@ -347,8 +360,7 @@ impl MpvOverlayView {
                     }
                 });
             }
-        })
-        .detach();
+        }));
     }
 
     pub fn hide_host_popup_if_needed(&mut self, cx: &mut Context<Self>) {
@@ -463,6 +475,7 @@ impl MpvOverlayView {
     }
 
     fn dismiss_popup(&mut self, cx: &mut Context<Self>) {
+        self.hover_task.take();
         let mut changed = false;
         if self.highlight_range.is_some() {
             self.highlight_range = None;
@@ -501,6 +514,7 @@ impl MpvOverlayView {
     }
 
     fn sub_seek(&mut self, delta: i32, cx: &mut Context<Self>) {
+        self.hover_task.take();
         self.mpv_client.send(MpvCommand::SubSeek(delta));
         self.last_hovered_char_start = None;
         self.highlight_range = None;
@@ -512,6 +526,7 @@ impl MpvOverlayView {
     }
 
     fn seek_relative(&mut self, seconds: f64, cx: &mut Context<Self>) {
+        self.hover_task.take();
         self.mpv_client.send(MpvCommand::SeekRelative(seconds));
         self.last_hovered_char_start = None;
         self.highlight_range = None;
