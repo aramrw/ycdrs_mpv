@@ -20,7 +20,7 @@ use gpui_kit::{
 };
 use tracing_subscriber::EnvFilter;
 use yomichan_gpui::{
-    PendingNotesDb, SharedYomichan, default_db_path, default_drafts_path,
+    PendingNotesDb, PopupController, SharedYomichan, default_db_path, default_drafts_path,
 };
 use yomichan_ipc::{IpcClient, default_ipc_addr};
 
@@ -120,6 +120,7 @@ fn open_overlay_window(
     config: &SharedMpvConfig,
     backend: &LookupBackend,
     mpv_client: &MpvClient,
+    popup: &PopupController,
     focus: bool,
     cx: &mut App,
 ) {
@@ -152,9 +153,10 @@ fn open_overlay_window(
     let c = mpv_client.clone();
     let s = mpv_state.clone();
     let cfg = config.clone();
+    let p = popup.clone();
 
     if let Ok(handle) = cx.open_window(options, |window, cx| {
-        let view = cx.new(|cx| MpvOverlayView::new(b, c, s, cfg, window, cx));
+        let view = cx.new(|cx| MpvOverlayView::new(b, c, s, cfg, p, window, cx));
         captured_view = Some(view.clone());
         cx.new(|cx| {
             gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
@@ -226,6 +228,7 @@ fn main() -> anyhow::Result<()> {
     let saved_bounds: SavedWindowBounds = Rc::new(RefCell::new(None));
     let mpv_state: SharedMpvState = Rc::new(RefCell::new(MpvState::default()));
     let config = SharedMpvConfig::load_or_default(default_mpv_config_path(), auto_hover);
+    let popup = PopupController::new();
 
     let app = gpui_kit::application().with_assets(gpui_kit::assets::AllAssets);
 
@@ -236,8 +239,11 @@ fn main() -> anyhow::Result<()> {
         let config = config.clone();
         let backend = backend.clone();
         let client = mpv_client.clone();
+        let popup = popup.clone();
         app.on_reopen(move |cx| {
-            open_overlay_window(&slot, &bounds, &state, &config, &backend, &client, true, cx);
+            open_overlay_window(
+                &slot, &bounds, &state, &config, &backend, &client, &popup, true, cx,
+            );
         });
     }
 
@@ -268,16 +274,14 @@ fn main() -> anyhow::Result<()> {
 
         {
             let slot = overlay_slot.clone();
-            cx.on_window_closed(move |cx, closed_id| {
+            let popup_c = popup.clone();
+            cx.on_window_closed(move |_cx, closed_id| {
                 if let Ok(mut guard) = slot.try_borrow_mut() {
-                    if let Some((handle, view)) = guard.as_ref() {
-                        if handle.window_id() == closed_id {
-                            *guard = None;
-                        } else {
-                            view.read(cx).on_window_closed(closed_id);
-                        }
+                    if guard.as_ref().is_some_and(|(h, _)| h.window_id() == closed_id) {
+                        *guard = None;
                     }
                 }
+                popup_c.on_window_closed(closed_id);
             })
             .detach();
         }
@@ -289,6 +293,7 @@ fn main() -> anyhow::Result<()> {
             &config,
             &backend,
             &mpv_client,
+            &popup,
             true,
             cx,
         );
@@ -299,6 +304,7 @@ fn main() -> anyhow::Result<()> {
         let config_loop = config.clone();
         let backend_loop = backend.clone();
         let client_loop = mpv_client.clone();
+        let popup_loop = popup.clone();
 
         cx.spawn(move |cx: &mut AsyncApp| {
             let mut cx = cx.clone();
@@ -319,6 +325,7 @@ fn main() -> anyhow::Result<()> {
                                     &config_loop,
                                     &backend_loop,
                                     &client_loop,
+                                    &popup_loop,
                                     false,
                                     cx,
                                 );

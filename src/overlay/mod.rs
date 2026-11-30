@@ -9,7 +9,7 @@ use gpui_kit::{
     AnyWindowHandle, App, AppContext, AsyncApp, Bounds, ClipboardItem, Context, FocusHandle,
     InteractiveElement, IntoElement, KeyDownEvent, ModifiersChangedEvent, MouseButton,
     MouseMoveEvent, ParentElement, Pixels, Point, Render, Styled, Task, WeakEntity, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowId, WindowKind, WindowOptions,
+    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
     component::v_flex,
     px, transparent_black,
 };
@@ -104,6 +104,7 @@ impl MpvOverlayView {
         mpv_client: MpvClient,
         shared_mpv_state: Rc<RefCell<MpvState>>,
         config: SharedMpvConfig,
+        popup: PopupController,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -119,7 +120,7 @@ impl MpvOverlayView {
             shared_mpv_state,
             config,
             ui_settings,
-            popup: PopupController::new(),
+            popup,
             focus_handle,
             host_popup_shown: false,
             last_anchor: None,
@@ -140,10 +141,6 @@ impl MpvOverlayView {
             lookup_gen: 0,
             hover_task: None,
         }
-    }
-
-    pub fn on_window_closed(&self, closed_id: WindowId) {
-        self.popup.on_window_closed(closed_id);
     }
 
     pub fn handle_mpv_event(&mut self, ev: MpvEvent, cx: &mut Context<Self>) {
