@@ -34,6 +34,12 @@ impl ConfigWindowView {
     ) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() && window.focused(cx).is_none() {
+                window.focus(&this.focus_handle, cx);
+            }
+        })
+        .detach();
         Self {
             config,
             mpv_client,
@@ -49,13 +55,22 @@ impl ConfigWindowView {
         cx.notify();
     }
 
-    fn handle_key_down(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
-        if !self.recording_keybind {
+    fn handle_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if ev.keystroke.key.eq_ignore_ascii_case("escape")
+            && !ev.keystroke.modifiers.platform
+            && !ev.keystroke.modifiers.control
+            && !ev.keystroke.modifiers.alt
+        {
+            cx.stop_propagation();
+            if self.recording_keybind {
+                self.recording_keybind = false;
+                cx.notify();
+            } else {
+                window.remove_window();
+            }
             return;
         }
-        if ev.keystroke.key.eq_ignore_ascii_case("escape") {
-            self.recording_keybind = false;
-            cx.notify();
+        if !self.recording_keybind {
             return;
         }
         if let Some(spec) = format_keybind(ev) {
@@ -73,8 +88,8 @@ impl Render for ConfigWindowView {
         v_flex()
             .id("mpv-config-window-root")
             .track_focus(&self.focus_handle)
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                this.handle_key_down(ev, cx);
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                this.handle_key_down(ev, window, cx);
             }))
             .size_full()
             .bg(theme.background)

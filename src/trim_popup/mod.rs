@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use gpui_kit::{
     App, AppContext as _, AsyncApp, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
-    ParentElement, Render, Styled, Subscription, WeakEntity, Window,
+    KeyDownEvent, ParentElement, Render, Styled, Subscription, WeakEntity, Window,
     component::{
         ActiveTheme,
         input::{InputEvent, InputState},
@@ -178,6 +178,13 @@ impl TrimPopupView {
 
         let cfg = config.get();
         let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() && window.focused(cx).is_none() {
+                window.focus(&this.focus_handle, cx);
+            }
+        })
+        .detach();
 
         Self {
             backend,
@@ -421,6 +428,16 @@ impl Render for TrimPopupView {
         v_flex()
             .id("trim-popup-root")
             .track_focus(&self.focus_handle)
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.key.eq_ignore_ascii_case("escape")
+                    && !ev.keystroke.modifiers.platform
+                    && !ev.keystroke.modifiers.control
+                    && !ev.keystroke.modifiers.alt
+                {
+                    cx.stop_propagation();
+                    this.stop_preview_and_close(window);
+                }
+            }))
             .size_full()
             .bg(theme.background)
             .border_1()

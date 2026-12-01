@@ -131,14 +131,16 @@ impl MpvOverlayView {
         let ui_settings = SharedUiSettings::load_or_default(default_ui_settings_path());
         let initial_state = shared_mpv_state.borrow().clone();
 
-        if let Some(cb) = on_window_deactivated {
-            cx.observe_window_activation(window, move |_, window, cx| {
-                if !window.is_window_active() {
-                    cb(cx);
+        cx.observe_window_activation(window, move |this, window, cx| {
+            if window.is_window_active() {
+                if window.focused(cx).is_none() {
+                    window.focus(&this.focus_handle, cx);
                 }
-            })
-            .detach();
-        }
+            } else if let Some(cb) = &on_window_deactivated {
+                cb(cx);
+            }
+        })
+        .detach();
 
         let mut view = Self {
             backend,
@@ -572,6 +574,7 @@ impl MpvOverlayView {
         };
         let weak_open = cx.weak_entity();
         let weak_mine = cx.weak_entity();
+        let weak_dismiss = cx.weak_entity();
         let callbacks = PopupCallbacks {
             on_open_search: Some(Rc::new(move |query, cx| {
                 let _ = weak_open.update(cx, |this, cx| {
@@ -582,6 +585,11 @@ impl MpvOverlayView {
             on_mine_entry: Some(Rc::new(move |entry_idx, entry, sentence, _mode, _, cx| {
                 let _ = weak_mine.update(cx, |this, cx| {
                     this.run_mine_entry(entry_idx, entry, sentence, cx);
+                });
+            })),
+            on_dismiss: Some(Rc::new(move |cx| {
+                let _ = weak_dismiss.update(cx, |this, cx| {
+                    this.dismiss_popup(cx);
                 });
             })),
         };
@@ -662,6 +670,9 @@ impl MpvOverlayView {
         self.selection_anchor = None;
         self.is_selecting = false;
         self.last_hovered_char_start = None;
+        if let Some(trim) = self.trim_popup.take() {
+            let _ = trim.update(cx, |_, window, _| window.remove_window());
+        }
         self.hide_all_popups(cx);
 
         if self.paused_by_us {
