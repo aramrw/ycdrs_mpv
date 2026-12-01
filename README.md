@@ -17,8 +17,8 @@ An always-on-top subtitle lookup overlay and Anki miner for [mpv](https://mpv.io
 | Key | Action |
 |---|---|
 | `space` / `p` | Pause |
-| `←` / `→` | Previous or next subtitle |
-| `shift`/`ctrl` + `←` / `→` | Short seek |
+| `←` / `→` or `shift` + `←` / `→` | Previous or next subtitle |
+| `ctrl` + `←` / `→` | Short seek |
 | `↑` / `↓` | Long seek |
 | `z` / `x` / `shift-z` | Subtitle delay earlier, later, reset |
 | `cmd-h` | Toggle auto-hover |

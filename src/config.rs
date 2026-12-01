@@ -89,6 +89,8 @@ pub struct MpvConfig {
     pub record_audio: bool,
     #[serde(default = "default_true")]
     pub record_image: bool,
+    #[serde(default = "default_true")]
+    pub follow_mpv_focus: bool,
 }
 
 impl Default for MpvConfig {
@@ -109,6 +111,7 @@ impl Default for MpvConfig {
             subtitle_font_size: default_font_size(),
             record_audio: true,
             record_image: true,
+            follow_mpv_focus: true,
         }
     }
 }

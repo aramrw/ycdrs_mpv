@@ -566,6 +566,25 @@ pub(super) fn render_playback_section(
                     div()
                         .text_xs()
                         .text_color(theme.muted_foreground)
+                        .child("Hide overlay when mpv loses focus"),
+                )
+                .child(
+                    Switch::new("cfg-follow-mpv-focus")
+                        .checked(cfg.follow_mpv_focus)
+                        .small()
+                        .on_click(cx.listener(|this, next: &bool, _, cx| {
+                            this.apply_update(cx, |c| c.follow_mpv_focus = *next);
+                        })),
+                ),
+        )
+        .child(
+            h_flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
                         .child("Subtitle Timing Shift Step (Z / X)"),
                 )
                 .child(

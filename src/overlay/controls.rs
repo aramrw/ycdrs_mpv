@@ -96,7 +96,7 @@ pub(super) fn render_controls_slot(
                 .xsmall()
                 .ghost()
                 .icon(Icon::new(IconName::SkipBack))
-                .tooltip("Previous subtitle (←)")
+                .tooltip("Previous subtitle (← / Shift+←)")
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.sub_seek(-1, cx);
                     window.focus(&this.focus_handle, cx);
@@ -107,7 +107,7 @@ pub(super) fn render_controls_slot(
                 .xsmall()
                 .ghost()
                 .icon(Icon::new(IconName::Rewind))
-                .tooltip("Seek -5s (Shift+←)")
+                .tooltip("Seek -5s (Ctrl+←)")
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.seek_relative(-5.0, cx);
                     window.focus(&this.focus_handle, cx);
@@ -133,7 +133,7 @@ pub(super) fn render_controls_slot(
                 .xsmall()
                 .ghost()
                 .icon(Icon::new(IconName::FastForward))
-                .tooltip("Seek +5s (Shift+→)")
+                .tooltip("Seek +5s (Ctrl+→)")
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.seek_relative(5.0, cx);
                     window.focus(&this.focus_handle, cx);
@@ -144,7 +144,7 @@ pub(super) fn render_controls_slot(
                 .xsmall()
                 .ghost()
                 .icon(Icon::new(IconName::SkipForward))
-                .tooltip("Next subtitle (→)")
+                .tooltip("Next subtitle (→ / Shift+→)")
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.sub_seek(1, cx);
                     window.focus(&this.focus_handle, cx);
@@ -293,18 +293,18 @@ pub(super) fn render_subtitle_pill(
     view: &MpvOverlayView,
     cfg: &MpvConfig,
     cx: &mut Context<MpvOverlayView>,
-) -> AnyElement {
-    let subtitle_text = if view.mpv_state.sub_text.is_empty() {
-        if view.mpv_state.connected {
-            "…"
-        } else {
-            "Launch mpv with --input-ipc-server=/tmp/yomichan-mpv.sock --sub-visibility=no"
-        }
-    } else {
+) -> Option<AnyElement> {
+    let subtitle_is_live = !view.mpv_state.sub_text.trim().is_empty();
+    if !subtitle_is_live && view.mpv_state.connected {
+        return None;
+    }
+
+    let subtitle_text = if subtitle_is_live {
         view.mpv_state.sub_text.as_str()
+    } else {
+        "Launch mpv with --input-ipc-server=/tmp/yomichan-mpv.sock --sub-visibility=no"
     };
 
-    let subtitle_is_live = !view.mpv_state.sub_text.is_empty();
     let font_px = cfg.subtitle_font_size.clamp(14, 48) as f32;
     let line_h = (font_px * 1.32).round();
     let subtitle_widget: AnyElement = if subtitle_is_live {
@@ -326,50 +326,52 @@ pub(super) fn render_subtitle_pill(
             .into_any_element()
     };
 
-    div()
-        .id("mpv-sub-pill")
-        .max_w(px(940.0))
-        .px_4()
-        .py(px(6.0))
-        .rounded_lg()
-        .bg(rgba(0x0f1117e0))
-        .border_1()
-        .border_color(rgba(0xffffff22))
-        .text_color(gpui_kit::rgb(0xfafafa))
-        .text_size(if subtitle_is_live {
-            px(font_px)
-        } else {
-            px(13.0)
-        })
-        .line_height(if subtitle_is_live {
-            px(line_h)
-        } else {
-            px(18.0)
-        })
-        .cursor_text()
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _, window, cx| {
-                cx.stop_propagation();
-                window.focus(&this.focus_handle, cx);
-                this.is_selecting = true;
-                this.selection_anchor = this.last_hover_byte;
-                this.selection_range = None;
-                cx.notify();
-            }),
-        )
-        .on_mouse_up(
-            MouseButton::Left,
-            cx.listener(|this, _, _, _cx| {
-                this.is_selecting = false;
-            }),
-        )
-        .on_mouse_up_out(
-            MouseButton::Left,
-            cx.listener(|this, _, _, _cx| {
-                this.is_selecting = false;
-            }),
-        )
-        .child(subtitle_widget)
-        .into_any_element()
+    Some(
+        div()
+            .id("mpv-sub-pill")
+            .max_w(px(940.0))
+            .px_4()
+            .py(px(6.0))
+            .rounded_lg()
+            .bg(rgba(0x0f1117e0))
+            .border_1()
+            .border_color(rgba(0xffffff22))
+            .text_color(gpui_kit::rgb(0xfafafa))
+            .text_size(if subtitle_is_live {
+                px(font_px)
+            } else {
+                px(13.0)
+            })
+            .line_height(if subtitle_is_live {
+                px(line_h)
+            } else {
+                px(18.0)
+            })
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    window.focus(&this.focus_handle, cx);
+                    this.is_selecting = true;
+                    this.selection_anchor = this.last_hover_byte;
+                    this.selection_range = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _cx| {
+                    this.is_selecting = false;
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _cx| {
+                    this.is_selecting = false;
+                }),
+            )
+            .child(subtitle_widget)
+            .into_any_element(),
+    )
 }

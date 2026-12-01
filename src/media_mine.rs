@@ -281,13 +281,14 @@ struct ExtractedMedia {
 }
 
 fn extract_media(mpv_state: &MpvState, clip: &ClipExtractOptions) -> ExtractedMedia {
-    let Some(media_path_str) = mpv_state.media_path.as_deref() else {
+    let Some(media_path) = mpv_state.resolved_media_path() else {
         return ExtractedMedia::default();
     };
-    let media_path = Path::new(media_path_str);
     if !media_path.is_file() {
         return ExtractedMedia::default();
     }
+    let media_path_cow = media_path.to_string_lossy();
+    let media_path_str = media_path_cow.as_ref();
 
     let start = clip.start_sec.max(0.0);
     let end = clip.end_sec.max(start + 0.05);

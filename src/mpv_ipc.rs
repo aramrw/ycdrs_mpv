@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::Duration;
@@ -27,8 +27,10 @@ pub struct MpvState {
     pub active_sub_track: Option<SubtitleTrackInfo>,
     pub paused: bool,
     pub window_minimized: bool,
+    pub window_focused: Option<bool>,
     pub media_path: Option<String>,
     pub media_title: Option<String>,
+    pub working_directory: Option<String>,
 }
 
 /// Property & connection events emitted by [`MpvClient`].
@@ -44,11 +46,33 @@ pub enum MpvEvent {
     ActiveSubTrack(Option<SubtitleTrackInfo>),
     Paused(bool),
     WindowMinimized(bool),
+    WindowFocused(Option<bool>),
     MediaPath(Option<String>),
     MediaTitle(Option<String>),
+    WorkingDirectory(Option<String>),
 }
 
 impl MpvState {
+    /// Resolves a path reported by `mpv` against `working-directory` when relative.
+    pub fn resolve_path(&self, raw: &str) -> PathBuf {
+        let p = Path::new(raw);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else if let Some(wd) = self.working_directory.as_deref().filter(|s| !s.is_empty()) {
+            Path::new(wd).join(p)
+        } else {
+            p.to_path_buf()
+        }
+    }
+
+    /// Returns the resolved [`PathBuf`] for `media_path`, if present.
+    pub fn resolved_media_path(&self) -> Option<PathBuf> {
+        self.media_path
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|p| self.resolve_path(p))
+    }
+
     /// Applies a single [`MpvEvent`] to this state snapshot, returning `true` if a visible
     /// UI field changed.
     pub fn apply_event(&mut self, ev: &MpvEvent) -> bool {
@@ -63,16 +87,28 @@ impl MpvState {
                 if self.connected
                     || !self.sub_text.is_empty()
                     || self.window_minimized
+                    || self.window_focused.is_some()
                     || self.sub_delay != 0.0
                     || self.time_pos.is_some()
                     || self.active_sub_track.is_some()
+                    || self.sub_start.is_some()
+                    || self.sub_end.is_some()
+                    || self.media_path.is_some()
+                    || self.media_title.is_some()
+                    || self.working_directory.is_some()
                 {
                     self.connected = false;
                     self.sub_text.clear();
+                    self.sub_start = None;
+                    self.sub_end = None;
                     self.sub_delay = 0.0;
                     self.time_pos = None;
                     self.active_sub_track = None;
                     self.window_minimized = false;
+                    self.window_focused = None;
+                    self.media_path = None;
+                    self.media_title = None;
+                    self.working_directory = None;
                     return true;
                 }
             }
@@ -118,6 +154,11 @@ impl MpvState {
                     return true;
                 }
             }
+            MpvEvent::WindowFocused(focused) => {
+                if self.window_focused != *focused {
+                    self.window_focused = *focused;
+                }
+            }
             MpvEvent::MediaPath(path) => {
                 if self.media_path != *path {
                     self.media_path = path.clone();
@@ -127,6 +168,11 @@ impl MpvState {
                 if self.media_title != *title {
                     self.media_title = title.clone();
                     return true;
+                }
+            }
+            MpvEvent::WorkingDirectory(dir) => {
+                if self.working_directory != *dir {
+                    self.working_directory = dir.clone();
                 }
             }
         }
@@ -157,7 +203,7 @@ impl MpvCommand {
             Self::SubSeek(offset) => json!({ "command": ["sub-seek", *offset] }),
             Self::SeekRelative(seconds) => json!({ "command": ["seek", *seconds, "relative"] }),
             Self::SeekAbsolute(seconds) => {
-                json!({ "command": ["seek", *seconds, "absolute", "exact"] })
+                json!({ "command": ["seek", *seconds, "absolute+exact"] })
             }
             Self::AddSubDelay(delta) => json!({ "command": ["add", "sub-delay", *delta] }),
             Self::SetSubDelay(seconds) => {
@@ -200,37 +246,47 @@ pub fn parse_mpv_line(line: &str) -> Option<MpvEvent> {
         "time-pos" => Some(MpvEvent::TimePos(data.and_then(|d| d.as_f64()))),
         "track-list" => {
             let selected = data.and_then(|d| d.as_array()).and_then(|tracks| {
-                tracks.iter().find_map(|item| {
-                    let kind = item.get("type")?.as_str()?;
-                    let is_selected = item.get("selected").and_then(|v| v.as_bool()).unwrap_or(false);
+                let mut fallback: Option<SubtitleTrackInfo> = None;
+                for item in tracks {
+                    let Some(kind) = item.get("type").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    let is_selected = item
+                        .get("selected")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
                     if kind != "sub" || !is_selected {
-                        return None;
+                        continue;
                     }
-                    let external_filename = item
-                        .get("external-filename")
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned);
-                    let ff_index = item
-                        .get("ff-index")
-                        .and_then(|v| v.as_u64())
-                        .and_then(|n| u32::try_from(n).ok());
-                    let track_id = item
-                        .get("id")
-                        .and_then(|v| v.as_u64())
-                        .and_then(|n| u32::try_from(n).ok());
-                    let codec = item
-                        .get("codec")
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned);
-                    Some(SubtitleTrackInfo {
-                        external_filename,
-                        ff_index,
-                        track_id,
-                        codec,
-                    })
-                })
+                    let info = SubtitleTrackInfo {
+                        external_filename: item
+                            .get("external-filename")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned),
+                        ff_index: item
+                            .get("ff-index")
+                            .and_then(|v| v.as_u64())
+                            .and_then(|n| u32::try_from(n).ok()),
+                        track_id: item
+                            .get("id")
+                            .and_then(|v| v.as_u64())
+                            .and_then(|n| u32::try_from(n).ok()),
+                        codec: item
+                            .get("codec")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned),
+                    };
+                    let main_sel = item.get("main-selection").and_then(|v| v.as_u64());
+                    if matches!(main_sel, None | Some(0)) {
+                        return Some(info);
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(info);
+                    }
+                }
+                fallback
             });
             Some(MpvEvent::ActiveSubTrack(selected))
         }
@@ -240,14 +296,30 @@ pub fn parse_mpv_line(line: &str) -> Option<MpvEvent> {
         "window-minimized" => Some(MpvEvent::WindowMinimized(
             data.and_then(|d| d.as_bool()).unwrap_or(false),
         )),
+        "focused" => Some(MpvEvent::WindowFocused(data.and_then(|d| d.as_bool()))),
         "path" => Some(MpvEvent::MediaPath(
             data.and_then(|d| d.as_str()).map(ToOwned::to_owned),
         )),
         "media-title" => Some(MpvEvent::MediaTitle(
             data.and_then(|d| d.as_str()).map(ToOwned::to_owned),
         )),
+        "working-directory" => Some(MpvEvent::WorkingDirectory(
+            data.and_then(|d| d.as_str()).map(ToOwned::to_owned),
+        )),
         _ => None,
     }
+}
+
+/// Returns `true` if `line` is an `mpv` `"shutdown"` event JSON line.
+pub fn is_shutdown_event(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    serde_json::from_str::<Value>(trimmed)
+        .ok()
+        .and_then(|v| v.get("event").and_then(|e| e.as_str()).map(|s| s == "shutdown"))
+        .unwrap_or(false)
 }
 
 /// Background `mpv` JSON IPC client.
@@ -334,6 +406,8 @@ fn handle_connected_stream(
         r#"{"command":["observe_property",8,"sub-delay"]}"#,
         r#"{"command":["observe_property",9,"time-pos"]}"#,
         r#"{"command":["observe_property",10,"track-list"]}"#,
+        r#"{"command":["observe_property",11,"working-directory"]}"#,
+        r#"{"command":["observe_property",12,"focused"]}"#,
     ];
     for line in observe_cmds {
         writer.write_all(line.as_bytes())?;
@@ -355,6 +429,9 @@ fn handle_connected_stream(
         match reader.read_line(&mut line_buf) {
             Ok(0) => return Ok(()),
             Ok(_) => {
+                if is_shutdown_event(&line_buf) {
+                    return Ok(());
+                }
                 if let Some(ev) = parse_mpv_line(&line_buf) {
                     if event_tx.send(ev).is_err() {
                         return Ok(());
@@ -374,7 +451,7 @@ fn handle_connected_stream(
 
 #[cfg(test)]
 mod tests {
-    use super::{MpvCommand, MpvEvent, SubtitleTrackInfo, parse_mpv_line};
+    use super::{MpvCommand, MpvEvent, SubtitleTrackInfo, is_shutdown_event, parse_mpv_line};
     use serde_json::json;
 
     #[cfg(unix)]
@@ -394,7 +471,7 @@ mod tests {
 
         let seek_abs: serde_json::Value =
             serde_json::from_str(&MpvCommand::SeekAbsolute(12.34).to_json_line()).unwrap();
-        assert_eq!(seek_abs["command"], json!(["seek", 12.34, "absolute", "exact"]));
+        assert_eq!(seek_abs["command"], json!(["seek", 12.34, "absolute+exact"]));
 
         let add_delay: serde_json::Value =
             serde_json::from_str(&MpvCommand::AddSubDelay(-0.1).to_json_line()).unwrap();
@@ -483,6 +560,58 @@ mod tests {
                 codec: Some("ass".to_string()),
             })))
         );
+        assert_eq!(
+            parse_mpv_line(
+                r#"{"event":"property-change","id":11,"name":"working-directory","data":"/Users/demo/Videos"}"#
+            ),
+            Some(MpvEvent::WorkingDirectory(Some(
+                "/Users/demo/Videos".to_string()
+            )))
+        );
+        assert_eq!(
+            parse_mpv_line(r#"{"event":"property-change","id":12,"name":"focused","data":true}"#),
+            Some(MpvEvent::WindowFocused(Some(true)))
+        );
+        assert_eq!(
+            parse_mpv_line(r#"{"event":"property-change","id":12,"name":"focused","data":false}"#),
+            Some(MpvEvent::WindowFocused(Some(false)))
+        );
+        assert_eq!(
+            parse_mpv_line(r#"{"event":"property-change","id":12,"name":"focused","data":null}"#),
+            Some(MpvEvent::WindowFocused(None))
+        );
+        assert_eq!(
+            parse_mpv_line(
+                r#"{"event":"property-change","id":10,"name":"track-list","data":[{"id":1,"type":"sub","selected":true,"main-selection":1,"external":true,"external-filename":"en.srt","codec":"subrip"},{"id":2,"type":"sub","selected":true,"main-selection":0,"external":true,"external-filename":"ja.srt","codec":"subrip"}]}"#
+            ),
+            Some(MpvEvent::ActiveSubTrack(Some(SubtitleTrackInfo {
+                external_filename: Some("ja.srt".to_string()),
+                ff_index: None,
+                track_id: Some(2),
+                codec: Some("subrip".to_string()),
+            })))
+        );
+    }
+
+    #[test]
+    fn resolves_relative_paths_against_working_directory() {
+        use super::MpvState;
+        use std::path::PathBuf;
+
+        let mut state = MpvState::default();
+        state.apply_event(&MpvEvent::WorkingDirectory(Some(
+            "/Users/demo/Videos".to_string(),
+        )));
+        state.apply_event(&MpvEvent::MediaPath(Some("ep01.mkv".to_string())));
+
+        assert_eq!(
+            state.resolved_media_path(),
+            Some(PathBuf::from("/Users/demo/Videos/ep01.mkv"))
+        );
+        assert_eq!(
+            state.resolve_path("/abs/sub.ass"),
+            PathBuf::from("/abs/sub.ass")
+        );
     }
 
     #[test]
@@ -498,5 +627,8 @@ mod tests {
             parse_mpv_line(r#"{"event":"property-change","id":9,"name":"volume","data":80}"#),
             None
         );
+        assert!(is_shutdown_event(r#"{"event":"shutdown"}"#));
+        assert!(!is_shutdown_event(r#"{"event":"file-loaded"}"#));
+        assert!(!is_shutdown_event(""));
     }
 }

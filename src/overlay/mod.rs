@@ -3,7 +3,7 @@ mod controls;
 use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, AsyncApp, Bounds, ClipboardItem, Context, FocusHandle,
@@ -22,7 +22,10 @@ use yomichan_ipc::PopupAnchor;
 use crate::config::{SharedMpvConfig, TrimPopupMode, matches_keybind};
 use crate::config_window::ConfigWindowView;
 use crate::media_mine::{ClipExtractOptions, LookupBackend};
-use crate::mpv_ipc::{MpvClient, MpvCommand, MpvEvent, MpvState};
+use crate::mpv_ipc::{MpvClient, MpvCommand, MpvEvent, MpvState, SubtitleTrackInfo};
+use crate::sub_tracks::{
+    SubtitleCue, find_subtitle_seek_target, load_subtitle_cues,
+};
 use crate::trim_popup::{TrimDoneCallback, TrimPopupRequest, TrimPopupView};
 
 use controls::{render_controls_slot, render_subtitle_pill};
@@ -65,6 +68,15 @@ fn is_shift_key_down() -> bool {
     false
 }
 
+#[derive(Clone, Copy, Debug)]
+struct PendingSeek {
+    origin: f64,
+    target: f64,
+    at: Instant,
+}
+
+type CueCacheKey = (Option<String>, Option<String>, Option<SubtitleTrackInfo>);
+
 /// Always-on-top transparent GPUI overlay sitting over `mpv` subtitles.
 ///
 /// Works as an out-of-process TCP IPC extension for `yomichan-app` (default) or in
@@ -96,15 +108,21 @@ pub struct MpvOverlayView {
     selection_range: Option<Range<usize>>,
     lookup_gen: u64,
     hover_task: Option<Task<()>>,
+    cues: Vec<SubtitleCue>,
+    cues_key: Option<CueCacheKey>,
+    cues_gen: u64,
+    pending_seek: Option<PendingSeek>,
 }
 
 impl MpvOverlayView {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         backend: LookupBackend,
         mpv_client: MpvClient,
         shared_mpv_state: Rc<RefCell<MpvState>>,
         config: SharedMpvConfig,
         popup: PopupController,
+        on_window_deactivated: Option<Rc<dyn Fn(&mut App)>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -113,7 +131,16 @@ impl MpvOverlayView {
         let ui_settings = SharedUiSettings::load_or_default(default_ui_settings_path());
         let initial_state = shared_mpv_state.borrow().clone();
 
-        Self {
+        if let Some(cb) = on_window_deactivated {
+            cx.observe_window_activation(window, move |_, window, cx| {
+                if !window.is_window_active() {
+                    cb(cx);
+                }
+            })
+            .detach();
+        }
+
+        let mut view = Self {
             backend,
             mpv_client,
             mpv_state: initial_state,
@@ -140,7 +167,59 @@ impl MpvOverlayView {
             selection_range: None,
             lookup_gen: 0,
             hover_task: None,
+            cues: Vec::new(),
+            cues_key: None,
+            cues_gen: 0,
+            pending_seek: None,
+        };
+        view.maybe_reload_cues(cx);
+        view
+    }
+
+    fn maybe_reload_cues(&mut self, cx: &mut Context<Self>) {
+        if !self.mpv_state.connected {
+            self.cues.clear();
+            self.cues_key = None;
+            self.pending_seek = None;
+            self.cues_gen = self.cues_gen.wrapping_add(1);
+            return;
         }
+
+        let key: CueCacheKey = (
+            self.mpv_state.working_directory.clone(),
+            self.mpv_state.media_path.clone(),
+            self.mpv_state.active_sub_track.clone(),
+        );
+        if self.cues_key.as_ref() == Some(&key) {
+            return;
+        }
+
+        self.cues_key = Some(key);
+        self.cues.clear();
+        self.pending_seek = None;
+        self.cues_gen = self.cues_gen.wrapping_add(1);
+
+        if self.mpv_state.media_path.is_none() && self.mpv_state.active_sub_track.is_none() {
+            return;
+        }
+
+        let snapshot = self.mpv_state.clone();
+        let gen = self.cues_gen;
+        cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let mut cx = cx.clone();
+            async move {
+                let loaded = cx
+                    .background_executor()
+                    .spawn(async move { load_subtitle_cues(&snapshot) })
+                    .await;
+                let _ = this.update(&mut cx, |this, _cx| {
+                    if this.cues_gen == gen {
+                        this.cues = loaded;
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     pub fn handle_mpv_event(&mut self, ev: MpvEvent, cx: &mut Context<Self>) {
@@ -156,6 +235,26 @@ impl MpvOverlayView {
                 self.last_hover_pos = None;
                 self.selection_anchor = None;
                 self.selection_range = None;
+                self.cues.clear();
+                self.cues_key = None;
+                self.pending_seek = None;
+                self.cues_gen = self.cues_gen.wrapping_add(1);
+            }
+            MpvEvent::Connected
+            | MpvEvent::MediaPath(_)
+            | MpvEvent::ActiveSubTrack(_)
+            | MpvEvent::WorkingDirectory(_) => {
+                self.maybe_reload_cues(cx);
+            }
+            MpvEvent::TimePos(Some(pos)) => {
+                if let Some(p) = self.pending_seek {
+                    if ((pos - p.target).abs() <= 0.15
+                        && (pos - p.target).abs() < (pos - p.origin).abs())
+                        || p.at.elapsed() >= Duration::from_millis(650)
+                    {
+                        self.pending_seek = None;
+                    }
+                }
             }
             MpvEvent::SubText(_) => {
                 self.hover_task.take();
@@ -527,6 +626,13 @@ impl MpvOverlayView {
         self.popup.hide(true, cx);
     }
 
+    pub fn close_auxiliary_windows(&mut self, cx: &mut Context<Self>) {
+        if let Some(trim) = self.trim_popup.take() {
+            let _ = trim.update(cx, |_, window, _| window.remove_window());
+        }
+        self.hide_all_popups(cx);
+    }
+
     fn copy_selection(&self, cx: &mut Context<Self>) {
         let text = self
             .selection_range
@@ -583,18 +689,48 @@ impl MpvOverlayView {
 
     fn sub_seek(&mut self, delta: i32, cx: &mut Context<Self>) {
         self.hover_task.take();
-        self.mpv_client.send(MpvCommand::SubSeek(delta));
         self.last_hovered_char_start = None;
         self.highlight_range = None;
         self.is_selecting = false;
         self.selection_anchor = None;
         self.selection_range = None;
         self.hide_all_popups(cx);
+
+        let now = Instant::now();
+        let pending_pos = self
+            .pending_seek
+            .and_then(|p| (now.duration_since(p.at) < Duration::from_millis(650)).then_some(p.target));
+        let live_pos = self
+            .mpv_state
+            .time_pos
+            .or_else(|| self.shared_mpv_state.borrow().time_pos);
+        let current_pos = pending_pos.or(live_pos);
+
+        if !self.cues.is_empty() {
+            if let Some(pos) = current_pos {
+                if let Some(target) =
+                    find_subtitle_seek_target(&self.cues, pos, self.mpv_state.sub_delay, delta)
+                {
+                    self.pending_seek = Some(PendingSeek {
+                        origin: pos,
+                        target,
+                        at: now,
+                    });
+                    self.mpv_client.send(MpvCommand::SeekAbsolute(target));
+                }
+                cx.notify();
+                return;
+            }
+        }
+
+        self.pending_seek = None;
+        self.mpv_client.send(MpvCommand::SubSeek(delta));
         cx.notify();
     }
 
     fn seek_relative(&mut self, seconds: f64, cx: &mut Context<Self>) {
         self.hover_task.take();
+        self.pending_seek = None;
         self.mpv_client.send(MpvCommand::SeekRelative(seconds));
         self.last_hovered_char_start = None;
         self.highlight_range = None;
@@ -918,13 +1054,11 @@ impl Render for MpvOverlayView {
             .py_1()
             .bg(transparent_black());
 
-        root.child(
-            v_flex()
-                .items_center()
-                .gap_1()
-                .child(subtitle_pill)
-                .child(controls_slot),
-        )
+        let mut stack = v_flex().items_center().gap_1();
+        if let Some(pill) = subtitle_pill {
+            stack = stack.child(pill);
+        }
+        root.child(stack.child(controls_slot))
     }
 }
 
