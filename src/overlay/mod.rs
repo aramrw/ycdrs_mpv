@@ -2,31 +2,30 @@ mod controls;
 
 use std::cell::RefCell;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, AsyncApp, Bounds, ClipboardItem, Context, FocusHandle,
     InteractiveElement, IntoElement, KeyDownEvent, ModifiersChangedEvent, MouseButton,
-    MouseMoveEvent, ParentElement, Pixels, Point, Render, Styled, Task, WeakEntity, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
+    MouseMoveEvent, ParentElement, PathPromptOptions, Pixels, Point, Render, Styled, Task,
+    WeakEntity, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
     component::v_flex,
     px, transparent_black,
 };
-use yomichan_gpui::{
-    LookupOutcome, PopupCallbacks, PopupController, SearchView, SharedUiSettings, char_range_at,
-    default_ui_settings_path, popup_bounds_for_anchor, snap_byte_offset_to_word_start,
-};
+use yomichan_gpui::{char_range_at, popup_bounds_for_anchor, snap_byte_offset_to_word_start};
 use yomichan_ipc::PopupAnchor;
 
 use crate::config::{SharedMpvConfig, TrimPopupMode, matches_keybind};
 use crate::config_window::ConfigWindowView;
 use crate::media_mine::{ClipExtractOptions, LookupBackend};
 use crate::mpv_ipc::{MpvClient, MpvCommand, MpvEvent, MpvState, SubtitleTrackInfo};
+use crate::mpv_launcher::collect_videos_in_folder;
 use crate::sub_tracks::{
     SubtitleCue, find_subtitle_seek_target, load_subtitle_cues,
 };
-use crate::trim_popup::{TrimDoneCallback, TrimPopupRequest, TrimPopupView};
+use crate::trim_popup::{TrimPopupRequest, TrimPopupView};
 
 use controls::{render_controls_slot, render_subtitle_pill};
 
@@ -79,16 +78,17 @@ type CueCacheKey = (Option<String>, Option<String>, Option<SubtitleTrackInfo>);
 
 /// Always-on-top transparent GPUI overlay sitting over `mpv` subtitles.
 ///
-/// Works as an out-of-process TCP IPC extension for `yomichan-app` (default) or in
-/// standalone local-DB mode.
+/// Connects to a running `yomichan-app` host over loopback TCP IPC.
 pub struct MpvOverlayView {
     backend: LookupBackend,
     mpv_client: MpvClient,
     mpv_state: MpvState,
     shared_mpv_state: Rc<RefCell<MpvState>>,
     config: SharedMpvConfig,
-    ui_settings: SharedUiSettings,
-    popup: PopupController,
+    launch_mpv: Rc<dyn Fn(Vec<PathBuf>) -> anyhow::Result<()>>,
+    launch_error: Option<String>,
+    picker_open: bool,
+    on_window_deactivated: Option<Rc<dyn Fn(&mut App)>>,
     focus_handle: FocusHandle,
     host_popup_shown: bool,
     last_anchor: Option<PopupAnchor>,
@@ -121,22 +121,24 @@ impl MpvOverlayView {
         mpv_client: MpvClient,
         shared_mpv_state: Rc<RefCell<MpvState>>,
         config: SharedMpvConfig,
-        popup: PopupController,
+        launch_mpv: Rc<dyn Fn(Vec<PathBuf>) -> anyhow::Result<()>>,
         on_window_deactivated: Option<Rc<dyn Fn(&mut App)>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
-        let ui_settings = SharedUiSettings::load_or_default(default_ui_settings_path());
         let initial_state = shared_mpv_state.borrow().clone();
 
+        let on_deact_obs = on_window_deactivated.clone();
         cx.observe_window_activation(window, move |this, window, cx| {
             if window.is_window_active() {
+                this.config.reload_from_disk();
                 if window.focused(cx).is_none() {
                     window.focus(&this.focus_handle, cx);
                 }
-            } else if let Some(cb) = &on_window_deactivated {
+                cx.notify();
+            } else if let Some(cb) = &on_deact_obs {
                 cb(cx);
             }
         })
@@ -148,8 +150,10 @@ impl MpvOverlayView {
             mpv_state: initial_state,
             shared_mpv_state,
             config,
-            ui_settings,
-            popup,
+            launch_mpv,
+            launch_error: None,
+            picker_open: false,
+            on_window_deactivated,
             focus_handle,
             host_popup_shown: false,
             last_anchor: None,
@@ -331,7 +335,7 @@ impl MpvOverlayView {
         if !cfg.auto_hover && !shift_down {
             self.hover_task.take();
             self.last_hovered_char_start = None;
-            if self.host_popup_shown || self.popup.is_open() {
+            if self.host_popup_shown {
                 self.hide_unpinned_popups(cx);
             }
             return;
@@ -453,95 +457,61 @@ impl MpvOverlayView {
                         .await;
                 }
                 let sentence_bg = sentence.clone();
-                if let LookupBackend::HostIpc(client) = &backend {
-                    let client = client.clone();
-                    let span = cx
-                        .background_executor()
-                        .spawn(async move {
-                            let rpc = if prefer_popup {
-                                client.show_popup(
-                                    &sentence_bg,
-                                    Some(snapped_start),
-                                    Some(sentence_bg.clone()),
-                                    Some(anchor),
-                                )
-                            } else {
-                                client.hover_search(
-                                    &sentence_bg,
-                                    snapped_start,
-                                    false,
-                                    false,
-                                    Some(anchor),
-                                )
-                            };
-                            match rpc {
-                                Ok(res) => res,
-                                Err(_) => {
-                                    let tok = hovered_token_at(&sentence_bg, snapped_start);
-                                    if !tok.is_empty() {
-                                        let _ = client.open_search_background(tok);
-                                    }
-                                    (snapped_start, tok.to_string(), tok.len())
-                                }
-                            }
-                        })
-                        .await;
-
-                    let _ = this.update(&mut cx, |this, cx| {
-                        if this.lookup_gen != gen {
-                            return;
-                        }
-                        let (start_byte, matched_text, matched_len) = span;
-                        this.last_hovered_term = if !matched_text.is_empty() {
-                            matched_text
-                        } else {
-                            hovered_token_at(&this.mpv_state.sub_text, start_byte).to_string()
-                        };
-                        this.highlight_range = if matched_len > 0 {
-                            Some(start_byte..(start_byte + matched_len))
-                        } else {
-                            let tok = hovered_token_at(&this.mpv_state.sub_text, start_byte);
-                            if !tok.is_empty() {
-                                Some(start_byte..(start_byte + tok.len()))
-                            } else {
-                                char_range_at(&this.mpv_state.sub_text, start_byte)
-                            }
-                        };
-                        this.host_popup_shown = true;
-                        cx.notify();
-                    });
-                    return;
-                }
-
-                let res = cx
+                let client = backend.client().clone();
+                let span = cx
                     .background_executor()
-                    .spawn(async move { backend.lookup_at(&sentence_bg, snapped_start) })
+                    .spawn(async move {
+                        let rpc = if prefer_popup {
+                            client.show_popup(
+                                &sentence_bg,
+                                Some(snapped_start),
+                                Some(sentence_bg.clone()),
+                                Some(anchor),
+                            )
+                        } else {
+                            client.hover_search(
+                                &sentence_bg,
+                                snapped_start,
+                                false,
+                                false,
+                                Some(anchor),
+                            )
+                        };
+                        match rpc {
+                            Ok(res) => res,
+                            Err(_) => {
+                                let tok = hovered_token_at(&sentence_bg, snapped_start);
+                                if !tok.is_empty() {
+                                    let _ = client.open_search_background(tok);
+                                }
+                                (snapped_start, tok.to_string(), tok.len())
+                            }
+                        }
+                    })
                     .await;
 
                 let _ = this.update(&mut cx, |this, cx| {
                     if this.lookup_gen != gen {
                         return;
                     }
-                    if let Ok(Some((char_start, outcome))) = res {
-                        this.last_hovered_term = if !outcome.matched_text.is_empty() {
-                            outcome.matched_text.clone()
+                    let (start_byte, matched_text, matched_len) = span;
+                    this.last_hovered_term = if !matched_text.is_empty() {
+                        matched_text
+                    } else {
+                        hovered_token_at(&this.mpv_state.sub_text, start_byte).to_string()
+                    };
+                    this.highlight_range = if matched_len > 0 {
+                        Some(start_byte..(start_byte + matched_len))
+                    } else {
+                        let tok = hovered_token_at(&this.mpv_state.sub_text, start_byte);
+                        if !tok.is_empty() {
+                            Some(start_byte..(start_byte + tok.len()))
                         } else {
-                            outcome.query.clone()
-                        };
-                        let highlight = if outcome.matched_byte_len > 0 {
-                            Some(char_start..(char_start + outcome.matched_byte_len))
-                        } else {
-                            char_range_at(&this.mpv_state.sub_text, char_start)
-                        };
-                        let show_popup = !outcome.is_empty();
-                        this.highlight_range = highlight;
-                        if show_popup {
-                            this.show_standalone_popup(outcome, Some(sentence), Some(anchor), cx);
-                        } else {
-                            this.hide_all_popups(cx);
+                            char_range_at(&this.mpv_state.sub_text, start_byte)
                         }
-                        cx.notify();
-                    }
+                    };
+                    this.host_popup_shown = true;
+                    cx.notify();
                 });
             }
         }));
@@ -552,86 +522,28 @@ impl MpvOverlayView {
             return;
         }
         self.host_popup_shown = false;
-        if let LookupBackend::HostIpc(client) = &self.backend {
-            let client = client.clone();
-            cx.background_executor()
-                .spawn(async move {
-                    let _ = client.hide_popup();
-                })
-                .detach();
-        }
-    }
-
-    fn show_standalone_popup(
-        &mut self,
-        outcome: LookupOutcome,
-        sentence: Option<String>,
-        anchor: Option<PopupAnchor>,
-        cx: &mut Context<Self>,
-    ) {
-        let LookupBackend::Standalone { ycd, drafts } = &self.backend else {
-            return;
-        };
-        let weak_open = cx.weak_entity();
-        let weak_mine = cx.weak_entity();
-        let weak_dismiss = cx.weak_entity();
-        let callbacks = PopupCallbacks {
-            on_open_search: Some(Rc::new(move |query, cx| {
-                let _ = weak_open.update(cx, |this, cx| {
-                    this.open_search_window_with_query(query, cx);
-                });
-            })),
-            on_drafts_changed: None,
-            on_mine_entry: Some(Rc::new(move |entry_idx, entry, sentence, _mode, _, cx| {
-                let _ = weak_mine.update(cx, |this, cx| {
-                    this.run_mine_entry(entry_idx, entry, sentence, cx);
-                });
-            })),
-            on_dismiss: Some(Rc::new(move |cx| {
-                let _ = weak_dismiss.update(cx, |this, cx| {
-                    this.dismiss_popup(cx);
-                });
-            })),
-        };
-        self.popup.show_or_update(
-            ycd,
-            drafts,
-            &self.ui_settings,
-            &callbacks,
-            outcome,
-            sentence,
-            anchor,
-            cx,
-        );
+        let client = self.backend.client().clone();
+        cx.background_executor()
+            .spawn(async move {
+                let _ = client.hide_popup();
+            })
+            .detach();
     }
 
     pub fn hide_unpinned_popups(&mut self, cx: &mut Context<Self>) {
         if self.host_popup_shown {
             self.last_hovered_char_start = None;
-            if let LookupBackend::HostIpc(client) = &self.backend {
-                let client = client.clone();
-                cx.background_executor()
-                    .spawn(async move {
-                        let _ = client.hide_popup_if_unpinned();
-                    })
-                    .detach();
-            }
-        }
-
-        let was_open = self.popup.is_open();
-        if was_open {
-            self.popup.hide(false, cx);
-            if !self.popup.is_open() {
-                self.highlight_range = None;
-                self.last_hovered_char_start = None;
-                cx.notify();
-            }
+            let client = self.backend.client().clone();
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = client.hide_popup_if_unpinned();
+                })
+                .detach();
         }
     }
 
     pub fn hide_all_popups(&mut self, cx: &mut Context<Self>) {
         self.hide_host_popup_if_needed(cx);
-        self.popup.hide(true, cx);
     }
 
     pub fn close_auxiliary_windows(&mut self, cx: &mut Context<Self>) {
@@ -840,15 +752,7 @@ impl MpvOverlayView {
         let mpv_client = self.mpv_client.clone();
         let shared_mpv_state = self.shared_mpv_state.clone();
         let config = self.config.clone();
-        let weak = cx.weak_entity();
-        let on_done: TrimDoneCallback = Rc::new(move |entry_idx, msg, cx| {
-            let _ = weak.update(cx, |this, cx| {
-                if let Some(idx) = entry_idx {
-                    this.popup.set_anki_status(idx, msg, cx);
-                }
-                cx.notify();
-            });
-        });
+        let on_deact = self.on_window_deactivated.clone();
 
         if let Ok((handle, _)) = gpui_kit::open_window(opts, cx, move |window, cx| {
             cx.new(|cx| {
@@ -858,7 +762,8 @@ impl MpvOverlayView {
                     shared_mpv_state,
                     config,
                     req,
-                    Some(on_done),
+                    None,
+                    on_deact,
                     window,
                     cx,
                 )
@@ -894,99 +799,150 @@ impl MpvOverlayView {
 
         let config = self.config.clone();
         let mpv_client = self.mpv_client.clone();
+        let on_deact = self.on_window_deactivated.clone();
         let weak = cx.weak_entity();
         let on_changed: Rc<dyn Fn(&mut App)> = Rc::new(move |cx| {
             let _ = weak.update(cx, |_, cx| cx.notify());
         });
 
         if let Ok((handle, _)) = gpui_kit::open_window(opts, cx, move |window, cx| {
-            cx.new(|cx| ConfigWindowView::new(config, mpv_client, on_changed, window, cx))
+            cx.new(|cx| {
+                ConfigWindowView::new(config, mpv_client, on_changed, on_deact, window, cx)
+            })
         }) {
             self.config_window = Some(handle.into());
         }
     }
 
-    fn run_mine_entry(
+    fn open_path_picker(
         &mut self,
-        entry_idx: usize,
-        entry: yomichan_rs::TermDictionaryEntry,
-        sentence: Option<String>,
+        options: PathPromptOptions,
+        on_picked: impl FnOnce(&mut Self, Vec<PathBuf>, &mut Context<Self>) + 'static,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let cfg = self.config.get();
-        if cfg.trim_popup_mode == TrimPopupMode::Always {
-            let mut req = self.default_trim_request();
-            req.entry_idx = Some(entry_idx);
-            let term = entry
-                .headwords
-                .first()
-                .map(|hw| hw.term.clone())
-                .unwrap_or_default();
-            req.entry = Some(entry);
-            req.initial_term = term;
-            if let Some(s) = sentence {
-                req.initial_sentence = s;
-            }
-            self.open_trim_popup(Some(req), cx);
+        crate::activate_app(cx);
+        if self.picker_open {
             return;
         }
+        self.picker_open = true;
 
-        let backend = self.backend.clone();
-        let mpv_state = self.mpv_state.clone();
-        cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let mut cx = cx.clone();
-            async move {
-                let res = cx
-                    .background_executor()
-                    .spawn(async move {
-                        backend.mine_entry(&entry, sentence.as_deref(), &mpv_state, &cfg, None)
-                    })
-                    .await;
-                let msg = match res {
-                    Ok(status) => status,
-                    Err(err) => format!("Err: {err}"),
-                };
-                let _ = this.update(&mut cx, |this, cx| {
-                    this.popup.set_anki_status(entry_idx, msg, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            // Give WindowServer time to activate this NonactivatingPanel app before
+            // NSOpenPanel spawns its remote XPC file browser sheet.
+            cx.background_executor()
+                .timer(Duration::from_millis(50))
+                .await;
+
+            let Ok(rx) = cx.update(|_, cx| {
+                crate::activate_app(cx);
+                let rx = cx.prompt_for_paths(options);
+                cx.spawn(move |cx: &mut AsyncApp| {
+                    let mut cx = cx.clone();
+                    async move {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(60))
+                            .await;
+                        cx.update(|cx| crate::activate_app(cx));
+                    }
+                })
+                .detach();
+                rx
+            }) else {
+                let _ = this.update(cx, |this, _| {
+                    this.picker_open = false;
                 });
-            }
+                return;
+            };
+
+            let selected: Option<Vec<PathBuf>> = rx.await.ok().and_then(|r| r.ok()).flatten();
+            let _ = this.update(cx, |this, cx| {
+                this.picker_open = false;
+                if let Some(paths) = selected.filter(|p| !p.is_empty()) {
+                    on_picked(this, paths, cx);
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
 
-    fn open_search_window(&self, cx: &mut App) {
-        let initial_query = if !self.last_hovered_term.is_empty() {
-            self.last_hovered_term.clone()
-        } else {
-            self.popup.current_query(cx).unwrap_or_default()
-        };
-        self.open_search_window_with_query(initial_query, cx);
+    pub(super) fn pick_video_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_path_picker(
+            PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: true,
+                prompt: Some("Select video file(s) for mpv".into()),
+            },
+            |this, paths, cx| {
+                this.launch_mpv_targets(paths, cx);
+            },
+            window,
+            cx,
+        );
     }
 
-    fn open_search_window_with_query(&self, initial_query: String, cx: &mut App) {
-        match &self.backend {
-            LookupBackend::HostIpc(client) => {
-                let _ = client.open_search(initial_query);
-            }
-            LookupBackend::Standalone { ycd, drafts } => {
-                let ycd = ycd.clone();
-                let drafts = drafts.clone();
-                let bounds = Bounds::centered(None, gpui_kit::size(px(760.0), px(640.0)), cx);
-                let options = WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    ..Default::default()
+    pub(super) fn pick_video_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_path_picker(
+            PathPromptOptions {
+                files: false,
+                directories: true,
+                multiple: false,
+                prompt: Some("Select folder of videos for mpv".into()),
+            },
+            |this, mut paths, cx| {
+                let Some(dir) = paths.pop() else {
+                    return;
                 };
+                let videos = collect_videos_in_folder(&dir);
+                if videos.is_empty() {
+                    this.launch_error =
+                        Some("No video files found in selected folder".to_string());
+                } else {
+                    this.launch_mpv_targets(videos, cx);
+                }
+            },
+            window,
+            cx,
+        );
+    }
 
-                let _ = gpui_kit::open_window(options, cx, move |window, cx| {
-                    let view =
-                        cx.new(|cx| SearchView::new(ycd, window, cx).with_drafts(drafts, cx));
-                    if !initial_query.is_empty() {
-                        view.update(cx, |v, cx| v.search_immediately(initial_query, window, cx));
-                    }
-                    view
-                });
+    pub(super) fn play_last_video(&mut self, cx: &mut Context<Self>) {
+        let Some(raw) = self.config.get().last_video_path else {
+            return;
+        };
+        let path = PathBuf::from(&raw);
+        if !path.exists() {
+            self.launch_error = Some(format!("Last video not found: {raw}"));
+            cx.notify();
+            return;
+        }
+        self.launch_mpv_targets(vec![path], cx);
+    }
+
+    fn launch_mpv_targets(&mut self, targets: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let first = targets.first().cloned();
+        match (self.launch_mpv)(targets) {
+            Ok(()) => {
+                self.launch_error = None;
+                if let Some(path) = first {
+                    self.config.record_last_video_path(&path);
+                }
+            }
+            Err(err) => {
+                self.launch_error = Some(format!("Failed to launch mpv: {err}"));
             }
         }
+        cx.notify();
+    }
+
+    fn open_search_window(&self, cx: &mut App) {
+        self.open_search_window_with_query(self.last_hovered_term.clone(), cx);
+    }
+
+    fn open_search_window_with_query(&self, initial_query: String, _cx: &mut App) {
+        let _ = self.backend.client().open_search(initial_query);
     }
 }
 
@@ -1080,7 +1036,10 @@ impl Render for MpvOverlayView {
         if let Some(pill) = subtitle_pill {
             stack = stack.child(pill);
         }
-        root.child(stack.child(controls_slot))
+        if let Some(controls) = controls_slot {
+            stack = stack.child(controls);
+        }
+        root.child(stack)
     }
 }
 

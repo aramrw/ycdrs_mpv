@@ -179,6 +179,7 @@ fn build_slider_state(
 }
 
 impl TrimPopupView {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         backend: LookupBackend,
         mpv_client: MpvClient,
@@ -186,6 +187,7 @@ impl TrimPopupView {
         config: SharedMpvConfig,
         request: TrimPopupRequest,
         on_done: Option<TrimDoneCallback>,
+        on_window_deactivated: Option<Rc<dyn Fn(&mut App)>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -245,9 +247,13 @@ impl TrimPopupView {
         let cfg = config.get();
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
-        cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active() && window.focused(cx).is_none() {
-                window.focus(&this.focus_handle, cx);
+        cx.observe_window_activation(window, move |this, window, cx| {
+            if window.is_window_active() {
+                if window.focused(cx).is_none() {
+                    window.focus(&this.focus_handle, cx);
+                }
+            } else if let Some(cb) = &on_window_deactivated {
+                cb(cx);
             }
         })
         .detach();

@@ -2,6 +2,7 @@ use gpui_kit::{
     AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
     StatefulInteractiveElement, Styled,
     assets::IconName,
+    base::Disableable as _,
     component::{
         ActiveTheme, Icon, Sizable,
         button::{Button, ButtonVariants as _},
@@ -19,23 +20,20 @@ pub(super) fn render_controls_slot(
     view: &MpvOverlayView,
     cfg: &MpvConfig,
     cx: &mut Context<MpvOverlayView>,
-) -> AnyElement {
+) -> Option<AnyElement> {
+    if !view.mpv_state.connected {
+        return None;
+    }
+
     let theme = cx.theme();
 
-    let status_dot_color = if view.mpv_state.connected {
-        gpui_kit::rgb(0x22c55e)
-    } else {
-        gpui_kit::rgb(0xef4444)
-    };
-    let status_label = if view.mpv_state.connected {
-        view.mpv_state
-            .media_title
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("mpv connected")
-    } else {
-        "Waiting for mpv IPC…"
-    };
+    let status_dot_color = gpui_kit::rgb(0x22c55e);
+    let status_label = view
+        .mpv_state
+        .media_title
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("mpv connected");
 
     let delay_label = if view.mpv_state.sub_delay.abs() < 0.005 {
         "0.0s".to_string()
@@ -44,33 +42,35 @@ pub(super) fn render_controls_slot(
     };
 
     if !cfg.controls_visible {
-        return h_flex()
-            .h(px(28.0))
-            .items_center()
-            .justify_center()
-            .child(
-                h_flex()
-                    .id("show-controls-btn")
-                    .items_center()
-                    .gap_1()
-                    .px_2()
-                    .py_0p5()
-                    .rounded_full()
-                    .bg(rgba(0x0f111766))
-                    .hover(|s| s.bg(rgba(0x0f1117cc)))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_controls(cx);
-                        window.focus(&this.focus_handle, cx);
-                    }))
-                    .child(div().size(px(7.0)).rounded_full().bg(status_dot_color))
-                    .child(
-                        Icon::new(IconName::ChevronUp)
-                            .size(px(12.0))
-                            .text_color(gpui_kit::rgb(0xa1a1aa)),
-                    ),
-            )
-            .into_any_element();
+        return Some(
+            h_flex()
+                .h(px(28.0))
+                .items_center()
+                .justify_center()
+                .child(
+                    h_flex()
+                        .id("show-controls-btn")
+                        .items_center()
+                        .gap_1()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_full()
+                        .bg(rgba(0x0f111766))
+                        .hover(|s| s.bg(rgba(0x0f1117cc)))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_controls(cx);
+                            window.focus(&this.focus_handle, cx);
+                        }))
+                        .child(div().size(px(7.0)).rounded_full().bg(status_dot_color))
+                        .child(
+                            Icon::new(IconName::ChevronUp)
+                                .size(px(12.0))
+                                .text_color(gpui_kit::rgb(0xa1a1aa)),
+                        ),
+                )
+                .into_any_element(),
+        );
     }
 
     let mut pill = h_flex()
@@ -210,10 +210,8 @@ pub(super) fn render_controls_slot(
                     window.focus(&this.focus_handle, cx);
                     cx.notify();
                 })),
-        );
-
-    if view.backend.is_host_ipc() {
-        pill = pill.child(
+        )
+        .child(
             Button::new("toggle-popup-mode")
                 .xsmall()
                 .outline()
@@ -228,7 +226,6 @@ pub(super) fn render_controls_slot(
                     cx.notify();
                 })),
         );
-    }
 
     let trim_tip = if cfg.trim_popup_keybind.is_empty() {
         "Trim & mine clip".to_string()
@@ -281,11 +278,113 @@ pub(super) fn render_controls_slot(
                 })),
         );
 
+    Some(
+        h_flex()
+            .h(px(28.0))
+            .items_center()
+            .justify_center()
+            .child(pill)
+            .into_any_element(),
+    )
+}
+
+fn render_launcher_pill(
+    view: &MpvOverlayView,
+    cfg: &MpvConfig,
+    cx: &mut Context<MpvOverlayView>,
+) -> AnyElement {
+    let border = cx.theme().border;
+    let status_dot_color = if view.launch_error.is_some() {
+        gpui_kit::rgb(0xef4444)
+    } else {
+        gpui_kit::rgb(0x71717a)
+    };
+    let status_widget = if let Some(err) = view.launch_error.as_deref() {
+        div()
+            .max_w(px(280.0))
+            .truncate()
+            .text_xs()
+            .text_color(gpui_kit::rgb(0xfca5a5))
+            .child(SharedString::from(err.to_string()))
+    } else {
+        div()
+            .text_xs()
+            .text_color(gpui_kit::rgb(0xd4d4d8))
+            .child("mpv")
+    };
+
+    let play_last_btn = match cfg.last_video_path.clone() {
+        Some(last_path) => Button::new("mpv-play-last-btn")
+            .outline()
+            .xsmall()
+            .icon(Icon::new(IconName::Play))
+            .label("Play Last Video")
+            .tooltip(last_path)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.play_last_video(cx);
+            })),
+        None => Button::new("mpv-play-last-btn")
+            .outline()
+            .xsmall()
+            .icon(Icon::new(IconName::Play))
+            .label("Play Last Video")
+            .disabled(true)
+            .tooltip("No previous video saved yet"),
+    };
+
     h_flex()
-        .h(px(28.0))
+        .id("mpv-launcher-pill")
         .items_center()
-        .justify_center()
-        .child(pill)
+        .gap_2()
+        .px_3()
+        .py_1p5()
+        .rounded_lg()
+        .bg(rgba(0x0f1117e0))
+        .border_1()
+        .border_color(border)
+        .child(div().size(px(8.0)).rounded_full().bg(status_dot_color))
+        .child(status_widget)
+        .child(
+            Button::new("mpv-open-video-btn")
+                .primary()
+                .xsmall()
+                .icon(Icon::new(IconName::Play))
+                .label("Open Video…")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.pick_video_files(window, cx);
+                })),
+        )
+        .child(
+            Button::new("mpv-open-folder-btn")
+                .outline()
+                .xsmall()
+                .icon(Icon::new(IconName::FolderOpen))
+                .label("Open Folder…")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.pick_video_folder(window, cx);
+                })),
+        )
+        .child(play_last_btn)
+        .child(
+            Button::new("mpv-launcher-config-btn")
+                .ghost()
+                .xsmall()
+                .icon(Icon::new(IconName::Settings))
+                .tooltip("Overlay settings")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.open_config_window(cx);
+                })),
+        )
+        .child(
+            Button::new("mpv-launcher-close-btn")
+                .ghost()
+                .xsmall()
+                .icon(Icon::new(IconName::Close))
+                .tooltip("Close overlay")
+                .on_click(|_, _, cx| {
+                    cx.quit();
+                }),
+        )
         .into_any_element()
 }
 
@@ -295,36 +394,26 @@ pub(super) fn render_subtitle_pill(
     cx: &mut Context<MpvOverlayView>,
 ) -> Option<AnyElement> {
     let subtitle_is_live = !view.mpv_state.sub_text.trim().is_empty();
-    if !subtitle_is_live && view.mpv_state.connected {
-        return None;
+    if !subtitle_is_live {
+        if view.mpv_state.connected {
+            return None;
+        }
+        return Some(render_launcher_pill(view, cfg, cx));
     }
 
-    let subtitle_text = if subtitle_is_live {
-        view.mpv_state.sub_text.as_str()
-    } else {
-        "Launch mpv with --input-ipc-server=/tmp/yomichan-mpv.sock --sub-visibility=no"
-    };
-
+    let subtitle_text = view.mpv_state.sub_text.as_str();
     let font_px = cfg.subtitle_font_size.clamp(14, 48) as f32;
     let line_h = (font_px * 1.32).round();
-    let subtitle_widget: AnyElement = if subtitle_is_live {
-        let entity = cx.entity().clone();
-        HoverText::new("mpv-sub-text", SharedString::from(subtitle_text.to_string()))
-            .highlight_range(view.highlight_range.clone())
-            .selection_range(view.selection_range.clone())
-            .on_hover(move |byte_ix, ev, window, cx| {
-                entity.update(cx, |this, cx| {
-                    this.on_subtitle_hover(byte_ix, ev, window, cx);
-                });
-            })
-            .into_any_element()
-    } else {
-        div()
-            .text_sm()
-            .text_color(gpui_kit::rgb(0xa1a1aa))
-            .child(SharedString::from(subtitle_text.to_string()))
-            .into_any_element()
-    };
+    let entity = cx.entity().clone();
+    let subtitle_widget = HoverText::new("mpv-sub-text", SharedString::from(subtitle_text.to_string()))
+        .highlight_range(view.highlight_range.clone())
+        .selection_range(view.selection_range.clone())
+        .on_hover(move |byte_ix, ev, window, cx| {
+            entity.update(cx, |this, cx| {
+                this.on_subtitle_hover(byte_ix, ev, window, cx);
+            });
+        })
+        .into_any_element();
 
     Some(
         div()
@@ -337,16 +426,8 @@ pub(super) fn render_subtitle_pill(
             .border_1()
             .border_color(rgba(0xffffff22))
             .text_color(gpui_kit::rgb(0xfafafa))
-            .text_size(if subtitle_is_live {
-                px(font_px)
-            } else {
-                px(13.0)
-            })
-            .line_height(if subtitle_is_live {
-                px(line_h)
-            } else {
-                px(18.0)
-            })
+            .text_size(px(font_px))
+            .line_height(px(line_h))
             .cursor_text()
             .on_mouse_down(
                 MouseButton::Left,

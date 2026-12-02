@@ -91,6 +91,12 @@ pub struct MpvConfig {
     pub record_image: bool,
     #[serde(default = "default_true")]
     pub follow_mpv_focus: bool,
+    #[serde(default)]
+    pub close_when_mpv_closes: bool,
+    #[serde(default = "default_true")]
+    pub minimize_when_mpv_minimizes: bool,
+    #[serde(default)]
+    pub last_video_path: Option<String>,
 }
 
 impl Default for MpvConfig {
@@ -112,6 +118,9 @@ impl Default for MpvConfig {
             record_audio: true,
             record_image: true,
             follow_mpv_focus: true,
+            close_when_mpv_closes: false,
+            minimize_when_mpv_minimizes: true,
+            last_video_path: None,
         }
     }
 }
@@ -149,6 +158,25 @@ impl SharedMpvConfig {
 
     pub fn get(&self) -> MpvConfig {
         self.inner.borrow().clone()
+    }
+
+    pub fn reload_from_disk(&self) {
+        if let Ok(raw) = fs::read_to_string(&self.path) {
+            if let Ok(cfg) = serde_json::from_str::<MpvConfig>(&raw) {
+                *self.inner.borrow_mut() = cfg;
+            }
+        }
+    }
+
+    pub fn record_last_video_path(&self, path: &std::path::Path) {
+        let next = path.to_string_lossy().into_owned();
+        if next.is_empty() {
+            return;
+        }
+        let unchanged = self.inner.borrow().last_video_path.as_deref() == Some(next.as_str());
+        if !unchanged {
+            self.update(|c| c.last_video_path = Some(next));
+        }
     }
 
     pub fn update(&self, f: impl FnOnce(&mut MpvConfig)) {
@@ -306,6 +334,7 @@ mod tests {
         assert_eq!(store.get().trim_popup_mode, TrimPopupMode::Always);
         assert_eq!(store.get().trim_popup_keybind, "m");
         assert_eq!(store.get().image_format, MediaImageFormat::StillJpeg);
+        assert_eq!(store.get().last_video_path, None);
 
         store.update(|c| {
             c.trim_popup_mode = TrimPopupMode::HotkeyOnly;
@@ -316,6 +345,9 @@ mod tests {
             c.anim_max_duration_ms = 2500;
             c.sub_delay_step_ms = 250;
             c.subtitle_font_size = 30;
+            c.close_when_mpv_closes = true;
+            c.minimize_when_mpv_minimizes = false;
+            c.last_video_path = Some("/tmp/ep01.mkv".to_string());
         });
 
         let reloaded = SharedMpvConfig::load_or_default(path, false);
@@ -323,6 +355,9 @@ mod tests {
         assert_eq!(cfg, store.get());
         assert_eq!(cfg.anim_max_duration_ms, 2500);
         assert_eq!(cfg.subtitle_font_size, 30);
+        assert!(cfg.close_when_mpv_closes);
+        assert!(!cfg.minimize_when_mpv_minimizes);
+        assert_eq!(cfg.last_video_path.as_deref(), Some("/tmp/ep01.mkv"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

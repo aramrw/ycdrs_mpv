@@ -12,7 +12,8 @@ use crate::config::{SharedMpvConfig, format_keybind};
 use crate::mpv_ipc::MpvClient;
 
 use sections::{
-    render_header, render_media_section, render_playback_section, render_trim_section,
+    render_behavior_section, render_header, render_media_section, render_playback_section,
+    render_trim_section,
 };
 
 /// Overlay settings window (`mpv_config.json`) opened from the subtitle bar's gear button.
@@ -29,14 +30,19 @@ impl ConfigWindowView {
         config: SharedMpvConfig,
         mpv_client: MpvClient,
         on_changed: Rc<dyn Fn(&mut App)>,
+        on_window_deactivated: Option<Rc<dyn Fn(&mut App)>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
-        cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active() && window.focused(cx).is_none() {
-                window.focus(&this.focus_handle, cx);
+        cx.observe_window_activation(window, move |this, window, cx| {
+            if window.is_window_active() {
+                if window.focused(cx).is_none() {
+                    window.focus(&this.focus_handle, cx);
+                }
+            } else if let Some(cb) = &on_window_deactivated {
+                cb(cx);
             }
         })
         .detach();
@@ -107,7 +113,8 @@ impl Render for ConfigWindowView {
                     .gap_2()
                     .child(render_trim_section(self, &cfg, &theme, cx))
                     .child(render_media_section(&cfg, &theme, cx))
-                    .child(render_playback_section(&cfg, &theme, cx)),
+                    .child(render_playback_section(&cfg, &theme, cx))
+                    .child(render_behavior_section(&cfg, &theme, cx)),
             )
     }
 }

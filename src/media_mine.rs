@@ -3,14 +3,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use yomichan_gpui::LookupOutcome;
 use yomichan_gpui::drafts::payload_from_entry;
-use yomichan_gpui::{
-    LookupOutcome, PendingNotesDb, SharedYomichan, lookup_at_byte_offset, lookup_text,
-    slice_from_byte_offset,
-};
 use yomichan_ipc::{DraftNotePayload, IpcClient, IpcResponse};
 use yomichan_rs::TermDictionaryEntry;
-use yomichan_rs::anki::core::NoteBuildOptions;
 
 use crate::config::{MediaImageFormat, MpvConfig};
 use crate::mpv_ipc::MpvState;
@@ -78,88 +74,41 @@ pub fn format_ts_10ms(sec: f64) -> String {
     }
 }
 
-/// Where `yomichan-mpv` sends lookups, searches, and mined cards:
-/// either to a running `yomichan-app` host over cross-platform TCP IPC,
-/// or directly against the local `.ycd` + `pending_notes.db` in standalone mode.
+/// Host IPC backend connecting `yomichan-mpv` to a running `yomichan-app` instance.
 #[derive(Clone)]
-pub enum LookupBackend {
-    HostIpc(IpcClient),
-    Standalone {
-        ycd: SharedYomichan,
-        drafts: PendingNotesDb,
-    },
-}
+pub struct LookupBackend(IpcClient);
 
 impl LookupBackend {
-    pub fn is_host_ipc(&self) -> bool {
-        matches!(self, Self::HostIpc(_))
+    pub fn new(client: IpcClient) -> Self {
+        Self(client)
     }
 
-    pub fn lookup_at(
-        &self,
-        sentence: &str,
-        byte_offset: usize,
-    ) -> anyhow::Result<Option<(usize, LookupOutcome)>> {
-        match self {
-            Self::HostIpc(client) => {
-                let Some((char_start, _)) = slice_from_byte_offset(sentence, byte_offset) else {
-                    return Ok(None);
-                };
-                match client.lookup(sentence, Some(char_start))? {
-                    IpcResponse::LookupResult {
-                        query,
-                        matched_text,
-                        matched_byte_len,
-                        entries_json,
-                    } => {
-                        let entries = yomichan_ipc::decode_entries(&entries_json);
-                        let parsed_doms = (!entries.is_empty())
-                            .then(|| yomichan_gpui::service::parse_outcome_doms(&entries));
-                        Ok(Some((
-                            char_start,
-                            LookupOutcome {
-                                query,
-                                matched_text,
-                                matched_byte_len,
-                                entries,
-                                segments: Vec::new(),
-                                parsed_doms,
-                            },
-                        )))
-                    }
-                    IpcResponse::Error { message } => anyhow::bail!(message),
-                    other => anyhow::bail!("unexpected IPC lookup response: {other:?}"),
-                }
-            }
-            Self::Standalone { ycd, .. } => lookup_at_byte_offset(ycd, sentence, byte_offset),
-        }
+    pub fn client(&self) -> &IpcClient {
+        &self.0
     }
 
     pub fn lookup_query(&self, query: &str) -> anyhow::Result<LookupOutcome> {
-        match self {
-            Self::HostIpc(client) => match client.lookup(query, None)? {
-                IpcResponse::LookupResult {
+        match self.0.lookup(query, None)? {
+            IpcResponse::LookupResult {
+                query,
+                matched_text,
+                matched_byte_len,
+                entries_json,
+            } => {
+                let entries = yomichan_ipc::decode_entries(&entries_json);
+                let parsed_doms = (!entries.is_empty())
+                    .then(|| yomichan_gpui::service::parse_outcome_doms(&entries));
+                Ok(LookupOutcome {
                     query,
                     matched_text,
                     matched_byte_len,
-                    entries_json,
-                } => {
-                    let entries = yomichan_ipc::decode_entries(&entries_json);
-                    let parsed_doms = (!entries.is_empty())
-                        .then(|| yomichan_gpui::service::parse_outcome_doms(&entries));
-                    Ok(LookupOutcome {
-                        query,
-                        matched_text,
-                        matched_byte_len,
-                        entries,
-                        segments: Vec::new(),
-                        parsed_doms,
-                    })
-                }
-                IpcResponse::Error { message } => anyhow::bail!(message),
-                other => anyhow::bail!("unexpected IPC lookup response: {other:?}"),
-            },
-            Self::Standalone { ycd, .. } => lookup_text(ycd, query),
+                    entries,
+                    segments: Vec::new(),
+                    parsed_doms,
+                })
+            }
+            IpcResponse::Error { message } => anyhow::bail!(message),
+            other => anyhow::bail!("unexpected IPC lookup response: {other:?}"),
         }
     }
 
@@ -202,7 +151,7 @@ impl LookupBackend {
         }
 
         let media = extract_media(mpv_state, clip);
-        let mut payload = DraftNotePayload {
+        let payload = DraftNotePayload {
             term: trimmed_term.to_string(),
             reading: String::new(),
             definition: String::new(),
@@ -214,17 +163,8 @@ impl LookupBackend {
             profile: None,
         };
 
-        match self {
-            Self::HostIpc(client) => {
-                client.queue_anki_draft(payload)?;
-                Ok("Sent to Host".to_string())
-            }
-            Self::Standalone { ycd, drafts } => {
-                payload.profile = Some(ycd.active_profile_name());
-                drafts.insert_payload(&payload)?;
-                Ok("Drafted".to_string())
-            }
-        }
+        self.0.queue_anki_draft(payload)?;
+        Ok("Sent to Host".to_string())
     }
 
     fn submit_entry_with_media(
@@ -233,56 +173,15 @@ impl LookupBackend {
         sentence: Option<&str>,
         media: &ExtractedMedia,
     ) -> anyhow::Result<String> {
-        match self {
-            Self::HostIpc(client) => {
-                let mut payload = payload_from_entry(
-                    entry,
-                    sentence,
-                    media.audio.as_deref().and_then(|p| p.to_str()),
-                    media.image.as_deref().and_then(|p| p.to_str()),
-                );
-                payload.tags.push("mpv".to_string());
-                client.queue_anki_draft(payload)?;
-                Ok("Sent to Host".to_string())
-            }
-            Self::Standalone { ycd, drafts } => {
-                let push_outcome = {
-                    let ycd_guard = ycd.0.read();
-                    let anki = ycd_guard.anki();
-
-                    let opts = NoteBuildOptions {
-                        sentence: sentence.map(ToOwned::to_owned),
-                        sentence_audio: media.audio.clone(),
-                        image: media.image.clone(),
-                        extra_tags: vec!["mpv".to_string()],
-                        ..Default::default()
-                    };
-
-                    anki.build_note(entry, &opts)
-                        .and_then(|note| anki.add_notes(&[note]))
-                };
-
-                if let Ok(ids) = push_outcome {
-                    return Ok(match ids.first() {
-                        Some(Some(_)) => "Added".to_string(),
-                        Some(None) => "Duplicate".to_string(),
-                        None => "Added".to_string(),
-                    });
-                }
-
-                // Fallback: save into pending_notes.db so mined media is never lost.
-                let mut payload = payload_from_entry(
-                    entry,
-                    sentence,
-                    media.audio.as_deref().and_then(|p| p.to_str()),
-                    media.image.as_deref().and_then(|p| p.to_str()),
-                );
-                payload.tags.push("mpv".to_string());
-                payload.profile = Some(ycd.active_profile_name());
-                drafts.insert_payload(&payload)?;
-                Ok("Drafted".to_string())
-            }
-        }
+        let mut payload = payload_from_entry(
+            entry,
+            sentence,
+            media.audio.as_deref().and_then(|p| p.to_str()),
+            media.image.as_deref().and_then(|p| p.to_str()),
+        );
+        payload.tags.push("mpv".to_string());
+        self.0.queue_anki_draft(payload)?;
+        Ok("Sent to Host".to_string())
     }
 }
 

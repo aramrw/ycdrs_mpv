@@ -2,6 +2,7 @@ mod config;
 mod config_window;
 mod media_mine;
 mod mpv_ipc;
+mod mpv_launcher;
 mod overlay;
 mod sub_tracks;
 mod trim_popup;
@@ -10,8 +11,7 @@ mod trim_popup;
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use std::cell::{Cell, RefCell};
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -24,13 +24,16 @@ use gpui_kit::{
 };
 use tracing_subscriber::EnvFilter;
 use yomichan_gpui::{
-    PendingNotesDb, PopupController, SharedYomichan, default_db_path, default_drafts_path,
+    ExtensionAction, ExtensionMode, ExternalExtensionManifest, default_extensions_dir,
+    save_external_manifest,
 };
 use yomichan_ipc::{IpcClient, default_ipc_addr};
 
 use config::{SharedMpvConfig, default_mpv_config_path};
+use config_window::ConfigWindowView;
 use media_mine::LookupBackend;
 use mpv_ipc::{MpvClient, MpvEvent, MpvState};
+use mpv_launcher::{ManagedMpv, expand_media_targets};
 use overlay::{
     CopySelection, DismissPopup, MpvOverlayView, OpenSearchWindow, SeekBackLong, SeekBackShort,
     SeekForwardLong, SeekForwardShort, SubDelayEarlier, SubDelayLater, SubDelayReset, SubSeekNext,
@@ -46,24 +49,12 @@ type SharedMpvState = Rc<RefCell<MpvState>>;
 #[command(
     name = "yomichan-mpv",
     version,
-    about = "Pure-Rust GPUI subtitle lookup overlay for mpv (connects to yomichan-app over TCP IPC, with standalone DB fallback)"
+    about = "Pure-Rust GPUI subtitle lookup overlay for mpv (extension for yomichan-app)"
 )]
 struct Cli {
     /// Loopback TCP address of a running yomichan-app host
     #[arg(long, env = "YOMICHAN_IPC_ADDR", default_value_t = default_ipc_addr())]
     ipc_addr: String,
-
-    /// Force standalone mode (open local db.ycd directly instead of connecting to yomichan-app)
-    #[arg(long, default_value_t = false)]
-    standalone: bool,
-
-    /// Path to a .ycd database file or directory (used in standalone fallback mode)
-    #[arg(long, env = "YOMICHAN_DB")]
-    db: Option<PathBuf>,
-
-    /// Path to pending Anki drafts SQLite file (used in standalone fallback mode)
-    #[arg(long, env = "YOMICHAN_DRAFTS_DB")]
-    drafts_db: Option<PathBuf>,
 
     /// Path to mpv's JSON IPC Unix socket
     #[arg(long, default_value = "/tmp/yomichan-mpv.sock")]
@@ -73,30 +64,127 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     auto_hover: bool,
 
-    /// Optional video file/URL to launch directly in mpv with IPC enabled
+    /// Register this binary as a yomichan-app extension manifest and exit
+    #[arg(long, default_value_t = false)]
+    install_extension: bool,
+
+    /// Open only the mpv overlay settings window and exit
+    #[arg(long, default_value_t = false)]
+    config: bool,
+
+    /// Optional video file or folder to launch directly in mpv with IPC enabled
     video: Option<PathBuf>,
 }
 
-struct ChildGuard(Option<Child>);
+fn install_extension_manifest() -> anyhow::Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    let resolved = exe.canonicalize().unwrap_or(exe);
+    let manifest = ExternalExtensionManifest {
+        name: "mpv Subtitle Overlay".to_string(),
+        description: Some(
+            "Always-on-top GPUI subtitle hover lookup & ffmpeg Anki media miner for mpv"
+                .to_string(),
+        ),
+        version: Some(env!("CARGO_PKG_VERSION").to_string()),
+        command: resolved.to_string_lossy().into_owned(),
+        args: Vec::new(),
+        mode: ExtensionMode::OnDemand,
+        enabled: true,
+        auto_start: false,
+        launch_label: Some("Open".to_string()),
+        actions: vec![ExtensionAction {
+            label: "Config".to_string(),
+            icon: Some("settings".to_string()),
+            args: vec!["--config".to_string()],
+            open_path: None,
+        }],
+    };
+    let dest = default_extensions_dir().join("yomichan-mpv.toml");
+    save_external_manifest(&dest, &manifest)?;
+    Ok(dest)
+}
 
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+fn run_config_only(socket: PathBuf, auto_hover: bool) {
+    let config = SharedMpvConfig::load_or_default(default_mpv_config_path(), auto_hover);
+    let (mpv_client, _event_rx) = MpvClient::connect(socket);
+
+    let app = gpui_kit::application().with_assets(gpui_kit::assets::AllAssets);
+    app.run(move |cx| {
+        gpui_kit::init(cx);
+        Theme::change(ThemeMode::Dark, None, cx);
+
+        cx.on_window_closed(|cx, _| {
+            cx.quit();
+        })
+        .detach();
+
+        let bounds = Bounds::centered(None, gpui_kit::size(px(490.0), px(540.0)), cx);
+        let opts = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            focus: true,
+            show: true,
+            ..Default::default()
+        };
+
+        let on_changed: Rc<dyn Fn(&mut App)> = Rc::new(|_| {});
+        if let Ok((handle, _)) = gpui_kit::open_window(opts, cx, move |window, cx| {
+            cx.new(|cx| ConfigWindowView::new(config, mpv_client, on_changed, None, window, cx))
+        }) {
+            activate_app(cx);
+            let _ = handle.update(cx, |_, window, _| window.activate_window());
+        }
+    });
+}
+
+/// Brings this process to the foreground on macOS (needed when modals or config windows
+/// are opened from a `NonactivatingPanel` popup or spawned from `yomichan-app`).
+pub fn activate_app(cx: &mut App) {
+    cx.activate(true);
+    #[cfg(target_os = "macos")]
+    if let Some(mtm) = objc2::MainThreadMarker::new() {
+        objc2_app_kit::NSApplication::sharedApplication(mtm).activate();
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn hide_all_native_windows(hidden_ids: &mut Vec<isize>) {
+    let Some(mtm) = objc2::MainThreadMarker::new() else {
+        return;
+    };
+    let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+    for win in app.windows().iter() {
+        if win.isVisible() {
+            let num = win.windowNumber();
+            win.orderOut(None);
+            if !hidden_ids.contains(&num) {
+                hidden_ids.push(num);
+            }
         }
     }
 }
 
-fn spawn_mpv(video: &Path, socket: &Path) -> anyhow::Result<Child> {
-    let ipc_arg = format!("--input-ipc-server={}", socket.to_string_lossy());
-    let child = Command::new("mpv")
-        .arg(ipc_arg)
-        .arg("--sub-visibility=no")
-        .arg(video)
-        .spawn()?;
-    Ok(child)
+#[cfg(not(target_os = "macos"))]
+fn hide_all_native_windows(_hidden_ids: &mut Vec<isize>) {}
+
+#[cfg(target_os = "macos")]
+fn restore_native_windows(hidden_ids: &mut Vec<isize>) {
+    if hidden_ids.is_empty() {
+        return;
+    }
+    let ids: Vec<isize> = hidden_ids.drain(..).collect();
+    let Some(mtm) = objc2::MainThreadMarker::new() else {
+        return;
+    };
+    let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+    for win in app.windows().iter() {
+        if ids.contains(&win.windowNumber()) {
+            win.orderFrontRegardless();
+        }
+    }
 }
+
+#[cfg(not(target_os = "macos"))]
+fn restore_native_windows(_hidden_ids: &mut Vec<isize>) {}
 
 fn default_overlay_bounds(cx: &App) -> WindowBounds {
     let overlay_width = px(980.0);
@@ -118,14 +206,15 @@ fn default_overlay_bounds(cx: &App) -> WindowBounds {
 
 fn should_show_overlay(
     state: &MpvState,
-    ever_connected: bool,
+    hide_on_disconnect: bool,
+    minimize_when_mpv_minimizes: bool,
     follow_mpv_focus: bool,
     our_app_active: bool,
 ) -> bool {
     if !state.connected {
-        return !ever_connected;
+        return !hide_on_disconnect;
     }
-    if state.window_minimized {
+    if minimize_when_mpv_minimizes && state.window_minimized {
         return false;
     }
     if follow_mpv_focus && state.window_focused == Some(false) {
@@ -149,17 +238,23 @@ struct OverlayHost {
     config: SharedMpvConfig,
     backend: LookupBackend,
     mpv_client: MpvClient,
-    popup: PopupController,
+    managed_mpv: Rc<RefCell<ManagedMpv>>,
     ever_connected: Rc<Cell<bool>>,
     visibility_gen: Rc<Cell<u64>>,
-    spawned_mpv: bool,
+    exit_on_disconnect: bool,
+    hidden_window_numbers: Rc<RefCell<Vec<isize>>>,
+    windows_suspended: Rc<Cell<bool>>,
 }
 
 impl OverlayHost {
     fn open_overlay(&self, focus: bool, cx: &mut App) {
+        if self.windows_suspended.replace(false) {
+            restore_native_windows(&mut self.hidden_window_numbers.borrow_mut());
+        }
         let existing = self.slot.borrow().clone();
         if let Some((handle, _)) = existing {
             if focus {
+                activate_app(cx);
                 let _ = handle.update(cx, |_, window, _| window.activate_window());
             }
             return;
@@ -184,7 +279,9 @@ impl OverlayHost {
         let c = self.mpv_client.clone();
         let s = self.mpv_state.clone();
         let cfg = self.config.clone();
-        let p = self.popup.clone();
+        let managed_mpv = self.managed_mpv.clone();
+        let launch_mpv: Rc<dyn Fn(Vec<PathBuf>) -> anyhow::Result<()>> =
+            Rc::new(move |targets| managed_mpv.borrow_mut().launch(&targets));
         let host_deact = self.clone();
         let on_deactivated: Rc<dyn Fn(&mut App)> = Rc::new(move |cx| {
             host_deact.schedule_visibility_sync(cx);
@@ -192,7 +289,7 @@ impl OverlayHost {
 
         if let Ok(handle) = cx.open_window(options, |window, cx| {
             let view = cx.new(|cx| {
-                MpvOverlayView::new(b, c, s, cfg, p, Some(on_deactivated), window, cx)
+                MpvOverlayView::new(b, c, s, cfg, launch_mpv, Some(on_deactivated), window, cx)
             });
             captured_view = Some(view.clone());
             cx.new(|cx| {
@@ -202,10 +299,15 @@ impl OverlayHost {
             if let Some(view) = captured_view {
                 *self.slot.borrow_mut() = Some((handle, view));
             }
+            if focus {
+                activate_app(cx);
+            }
         }
     }
 
     fn close_overlay(&self, force_hide_popups: bool, close_aux: bool, cx: &mut App) {
+        self.windows_suspended.set(false);
+        restore_native_windows(&mut self.hidden_window_numbers.borrow_mut());
         let open = self.slot.borrow_mut().take();
         if let Some((handle, view)) = open {
             let _ = handle.update(cx, |_, window, cx| {
@@ -224,25 +326,99 @@ impl OverlayHost {
         }
     }
 
-    fn apply_visibility_now(&self, force_hide_popups: bool, close_aux: bool, cx: &mut App) {
-        self.visibility_gen
-            .set(self.visibility_gen.get().wrapping_add(1));
-        let state = self.mpv_state.borrow().clone();
-        let follow_mpv_focus = self.config.get().follow_mpv_focus;
-        let our_app_active = any_our_window_active(cx);
-        if should_show_overlay(
-            &state,
-            self.ever_connected.get(),
-            follow_mpv_focus,
-            our_app_active,
-        ) {
-            self.open_overlay(false, cx);
-        } else {
-            self.close_overlay(force_hide_popups, close_aux, cx);
+    fn suspend_windows(&self, cx: &mut App) {
+        #[cfg(target_os = "macos")]
+        {
+            hide_all_native_windows(&mut self.hidden_window_numbers.borrow_mut());
+            self.windows_suspended.set(true);
+            let _ = cx;
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.close_overlay(false, false, cx);
         }
     }
 
+    fn restore_windows(&self, focus: bool, cx: &mut App) {
+        if self.windows_suspended.replace(false) {
+            restore_native_windows(&mut self.hidden_window_numbers.borrow_mut());
+        }
+        self.open_overlay(focus, cx);
+        let client = self.backend.client().clone();
+        cx.background_executor()
+            .spawn(async move {
+                let _ = client.set_popup_suspended(false);
+            })
+            .detach();
+    }
+
+    fn apply_visibility_now(&self, force_hide_popups: bool, close_aux: bool, cx: &mut App) {
+        let gen = self.visibility_gen.get().wrapping_add(1);
+        self.visibility_gen.set(gen);
+        self.config.reload_from_disk();
+        let state = self.mpv_state.borrow().clone();
+        let cfg = self.config.get();
+        let our_app_active = any_our_window_active(cx);
+        let hide_on_disconnect =
+            (self.exit_on_disconnect || cfg.close_when_mpv_closes) && self.ever_connected.get();
+        if should_show_overlay(
+            &state,
+            hide_on_disconnect,
+            cfg.minimize_when_mpv_minimizes,
+            cfg.follow_mpv_focus,
+            our_app_active,
+        ) {
+            self.restore_windows(false, cx);
+            return;
+        }
+
+        if !state.connected {
+            self.close_overlay(force_hide_popups, close_aux, cx);
+            return;
+        }
+
+        if cfg.minimize_when_mpv_minimizes && state.window_minimized {
+            self.suspend_windows(cx);
+            let client = self.backend.client().clone();
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = client.set_popup_suspended(true);
+                })
+                .detach();
+            return;
+        }
+
+        // mpv lost focus: check whether the user is interacting with yomichan-app's
+        // floating dictionary popup before suspending everything.
+        let host = self.clone();
+        let client = self.backend.client().clone();
+        cx.spawn(move |cx: &mut AsyncApp| {
+            let mut cx = cx.clone();
+            async move {
+                let popup_active = cx
+                    .background_executor()
+                    .spawn(async move { client.set_popup_suspended(true).unwrap_or(false) })
+                    .await;
+                cx.update(|cx| {
+                    if host.visibility_gen.get() != gen {
+                        return;
+                    }
+                    if popup_active {
+                        host.schedule_visibility_sync_after(cx, 250);
+                    } else {
+                        host.suspend_windows(cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     fn schedule_visibility_sync(&self, cx: &mut App) {
+        self.schedule_visibility_sync_after(cx, 120);
+    }
+
+    fn schedule_visibility_sync_after(&self, cx: &mut App, delay_ms: u64) {
         let next_gen = self.visibility_gen.get().wrapping_add(1);
         self.visibility_gen.set(next_gen);
         let host = self.clone();
@@ -250,7 +426,7 @@ impl OverlayHost {
             let mut cx = cx.clone();
             async move {
                 cx.background_executor()
-                    .timer(Duration::from_millis(120))
+                    .timer(Duration::from_millis(delay_ms))
                     .await;
                 cx.update(|cx| {
                     if host.visibility_gen.get() == next_gen {
@@ -272,49 +448,59 @@ fn main() -> anyhow::Result<()> {
 
     let cli = Cli::parse();
 
-    let backend = if !cli.standalone {
-        let client = IpcClient::new(cli.ipc_addr.clone());
-        if client.ping().is_ok() {
-            tracing::info!("Connected to yomichan-app host at {}", cli.ipc_addr);
-            LookupBackend::HostIpc(client)
-        } else {
-            let db_path = cli.db.unwrap_or_else(default_db_path);
-            let drafts_path = cli.drafts_db.unwrap_or_else(default_drafts_path);
-            LookupBackend::Standalone {
-                ycd: SharedYomichan::open(&db_path)?,
-                drafts: PendingNotesDb::open(&drafts_path)?,
-            }
-        }
-    } else {
-        let db_path = cli.db.unwrap_or_else(default_db_path);
-        let drafts_path = cli.drafts_db.unwrap_or_else(default_drafts_path);
-        LookupBackend::Standalone {
-            ycd: SharedYomichan::open(&db_path)?,
-            drafts: PendingNotesDb::open(&drafts_path)?,
-        }
-    };
+    if cli.install_extension {
+        let dest = install_extension_manifest()?;
+        println!("Installed extension manifest to {}", dest.display());
+        return Ok(());
+    }
 
-    let _mpv_child = if let Some(video) = &cli.video {
-        Some(ChildGuard(Some(spawn_mpv(video, &cli.socket)?)))
+    if cli.config {
+        run_config_only(cli.socket, cli.auto_hover);
+        return Ok(());
+    }
+
+    let client = IpcClient::new(cli.ipc_addr.clone());
+    if client.ping().is_err() {
+        anyhow::bail!(
+            "yomichan-mpv requires a running yomichan-app host on {}. Launch yomichan-app first.",
+            cli.ipc_addr
+        );
+    }
+    tracing::info!("Connected to yomichan-app host at {}", cli.ipc_addr);
+    let backend = LookupBackend::new(client);
+
+    let auto_hover = cli.auto_hover;
+    let config = SharedMpvConfig::load_or_default(default_mpv_config_path(), auto_hover);
+
+    let managed_mpv = Rc::new(RefCell::new(ManagedMpv::new(cli.socket.clone())));
+    let exit_on_disconnect = if let Some(video) = &cli.video {
+        let targets = expand_media_targets(std::slice::from_ref(video));
+        if targets.is_empty() {
+            anyhow::bail!("No video files found at {}", video.display());
+        }
+        managed_mpv.borrow_mut().launch(&targets)?;
+        config.record_last_video_path(&targets[0]);
+        true
     } else {
-        None
+        false
     };
 
     let socket = cli.socket;
-    let auto_hover = cli.auto_hover;
     let (mpv_client, mut event_rx) = MpvClient::connect(socket);
 
     let host = OverlayHost {
         slot: Rc::new(RefCell::new(None)),
         saved_bounds: Rc::new(RefCell::new(None)),
         mpv_state: Rc::new(RefCell::new(MpvState::default())),
-        config: SharedMpvConfig::load_or_default(default_mpv_config_path(), auto_hover),
+        config,
         backend,
         mpv_client,
-        popup: PopupController::new(),
+        managed_mpv: managed_mpv.clone(),
         ever_connected: Rc::new(Cell::new(false)),
         visibility_gen: Rc::new(Cell::new(0)),
-        spawned_mpv: _mpv_child.is_some(),
+        exit_on_disconnect,
+        hidden_window_numbers: Rc::new(RefCell::new(Vec::new())),
+        windows_suspended: Rc::new(Cell::new(false)),
     };
 
     let app = gpui_kit::application().with_assets(gpui_kit::assets::AllAssets);
@@ -322,7 +508,7 @@ fn main() -> anyhow::Result<()> {
     {
         let host_reopen = host.clone();
         app.on_reopen(move |cx| {
-            host_reopen.open_overlay(true, cx);
+            host_reopen.restore_windows(true, cx);
         });
     }
 
@@ -359,7 +545,6 @@ fn main() -> anyhow::Result<()> {
                         *guard = None;
                     }
                 }
-                host_closed.popup.on_window_closed(closed_id);
                 host_closed.schedule_visibility_sync(cx);
             })
             .detach();
@@ -387,14 +572,25 @@ fn main() -> anyhow::Result<()> {
                                 host_loop.apply_visibility_now(false, false, cx);
                             }
                             MpvEvent::Disconnected => {
+                                if host_loop.windows_suspended.replace(false) {
+                                    restore_native_windows(
+                                        &mut host_loop.hidden_window_numbers.borrow_mut(),
+                                    );
+                                }
                                 let open = host_loop.slot.borrow().clone();
                                 if let Some((handle, view)) = open {
                                     let _ = handle.update(cx, |_, _, cx| {
-                                        view.update(cx, |v, cx| v.handle_mpv_event(ev, cx));
+                                        view.update(cx, |v, cx| {
+                                            v.close_auxiliary_windows(cx);
+                                            v.handle_mpv_event(ev, cx);
+                                        });
                                     });
                                 }
                                 host_loop.apply_visibility_now(true, true, cx);
-                                if host_loop.spawned_mpv {
+                                let should_exit = host_loop.exit_on_disconnect
+                                    || (host_loop.ever_connected.get()
+                                        && host_loop.config.get().close_when_mpv_closes);
+                                if should_exit {
                                     cx.quit();
                                 }
                             }
@@ -419,6 +615,22 @@ fn main() -> anyhow::Result<()> {
                             MpvEvent::WindowFocused(Some(false)) => {
                                 host_loop.schedule_visibility_sync(cx);
                             }
+                            MpvEvent::MediaPath(_) | MpvEvent::WorkingDirectory(_) => {
+                                if let Some(path) = host_loop
+                                    .mpv_state
+                                    .borrow()
+                                    .resolved_media_path()
+                                    .filter(|p| p.is_file())
+                                {
+                                    host_loop.config.record_last_video_path(&path);
+                                }
+                                let open = host_loop.slot.borrow().clone();
+                                if let Some((handle, view)) = open {
+                                    let _ = handle.update(cx, |_, _, cx| {
+                                        view.update(cx, |v, cx| v.handle_mpv_event(ev, cx));
+                                    });
+                                }
+                            }
                             _ => {
                                 let open = host_loop.slot.borrow().clone();
                                 if let Some((handle, view)) = open {
@@ -435,6 +647,7 @@ fn main() -> anyhow::Result<()> {
         .detach();
     });
 
+    managed_mpv.borrow_mut().stop();
     Ok(())
 }
 
@@ -444,11 +657,12 @@ mod tests {
 
     #[test]
     fn overlay_visibility_tracks_connection_minimize_and_focus() {
-        // Before ever connecting, show the waiting/launch-instructions overlay.
+        // Launcher mode (`hide_on_disconnect = false`): stays visible when disconnected
+        // so the Video/Folder launcher pill remains accessible.
         let disconnected = MpvState::default();
-        assert!(should_show_overlay(&disconnected, false, true, false));
-        // Once connected before, disconnecting closes the overlay.
-        assert!(!should_show_overlay(&disconnected, true, true, true));
+        assert!(should_show_overlay(&disconnected, false, true, true, false));
+        // Close-on-mpv-close / CLI mode (`hide_on_disconnect = true`): hides when disconnected.
+        assert!(!should_show_overlay(&disconnected, true, true, true, true));
 
         // Connected & focused -> visible.
         let mut active = MpvState {
@@ -456,23 +670,24 @@ mod tests {
             window_focused: Some(true),
             ..Default::default()
         };
-        assert!(should_show_overlay(&active, true, true, false));
+        assert!(should_show_overlay(&active, true, true, true, false));
 
-        // Minimized -> always hidden.
+        // Minimized -> hidden when minimize_when_mpv_minimizes is enabled, visible when disabled.
         active.window_minimized = true;
-        assert!(!should_show_overlay(&active, true, true, true));
+        assert!(!should_show_overlay(&active, true, true, true, true));
+        assert!(should_show_overlay(&active, true, false, true, false));
         active.window_minimized = false;
 
         // Unfocused mpv with follow_mpv_focus enabled: hidden unless our app has focus.
         active.window_focused = Some(false);
-        assert!(!should_show_overlay(&active, true, true, false));
-        assert!(should_show_overlay(&active, true, true, true));
+        assert!(!should_show_overlay(&active, true, true, true, false));
+        assert!(should_show_overlay(&active, true, true, true, true));
 
         // Unfocused mpv with follow_mpv_focus disabled: stays visible.
-        assert!(should_show_overlay(&active, true, false, false));
+        assert!(should_show_overlay(&active, true, true, false, false));
 
         // Unsupported VO (`window_focused == None`): stays visible.
         active.window_focused = None;
-        assert!(should_show_overlay(&active, true, true, false));
+        assert!(should_show_overlay(&active, true, true, true, false));
     }
 }

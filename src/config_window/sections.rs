@@ -566,25 +566,6 @@ pub(super) fn render_playback_section(
                     div()
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child("Hide overlay when mpv loses focus"),
-                )
-                .child(
-                    Switch::new("cfg-follow-mpv-focus")
-                        .checked(cfg.follow_mpv_focus)
-                        .small()
-                        .on_click(cx.listener(|this, next: &bool, _, cx| {
-                            this.apply_update(cx, |c| c.follow_mpv_focus = *next);
-                        })),
-                ),
-        )
-        .child(
-            h_flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
                         .child("Subtitle Timing Shift Step (Z / X)"),
                 )
                 .child(
@@ -696,6 +677,72 @@ pub(super) fn render_playback_section(
                             |this, _, cx| this.apply_update(cx, |c| c.subtitle_font_size = 32),
                             cx,
                         )),
+                ),
+        )
+        .into_any_element()
+}
+
+pub(super) fn render_behavior_section(
+    cfg: &MpvConfig,
+    theme: &Theme,
+    cx: &mut Context<ConfigWindowView>,
+) -> AnyElement {
+    section_card("Behavior", theme)
+        .child(
+            h_flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("Close when mpv closes"),
+                )
+                .child(
+                    Switch::new("cfg-close-on-mpv-close")
+                        .checked(cfg.close_when_mpv_closes)
+                        .small()
+                        .on_click(cx.listener(|this, next: &bool, _, cx| {
+                            this.apply_update(cx, |c| c.close_when_mpv_closes = *next);
+                        })),
+                ),
+        )
+        .child(
+            h_flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("Minimize when mpv minimizes"),
+                )
+                .child(
+                    Switch::new("cfg-minimize-on-mpv-min")
+                        .checked(cfg.minimize_when_mpv_minimizes)
+                        .small()
+                        .on_click(cx.listener(|this, next: &bool, _, cx| {
+                            this.apply_update(cx, |c| c.minimize_when_mpv_minimizes = *next);
+                        })),
+                ),
+        )
+        .child(
+            h_flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("Hide overlay when mpv loses focus"),
+                )
+                .child(
+                    Switch::new("cfg-follow-mpv-focus")
+                        .checked(cfg.follow_mpv_focus)
+                        .small()
+                        .on_click(cx.listener(|this, next: &bool, _, cx| {
+                            this.apply_update(cx, |c| c.follow_mpv_focus = *next);
+                        })),
                 ),
         )
         .into_any_element()
