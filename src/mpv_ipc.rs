@@ -1,10 +1,41 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::sync::mpsc as async_mpsc;
+
+/// Lock-free live `mpv` playback position (`time-pos` in seconds) updated on the IPC reader thread.
+#[derive(Clone, Debug)]
+pub struct LiveTimePos(Arc<AtomicU64>);
+
+impl Default for LiveTimePos {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LiveTimePos {
+    pub fn new() -> Self {
+        Self(Arc::new(AtomicU64::new(f64::NAN.to_bits())))
+    }
+
+    pub fn get(&self) -> Option<f64> {
+        let v = f64::from_bits(self.0.load(Ordering::Relaxed));
+        v.is_finite().then_some(v)
+    }
+
+    pub fn set(&self, val: Option<f64>) {
+        let bits = val
+            .filter(|v| v.is_finite())
+            .unwrap_or(f64::NAN)
+            .to_bits();
+        self.0.store(bits, Ordering::Relaxed);
+    }
+}
 
 /// Active subtitle track metadata observed from `mpv`'s `track-list`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -214,23 +245,37 @@ impl MpvCommand {
     }
 }
 
-/// Parses a single newline-delimited JSON line from `mpv`'s IPC socket into an [`MpvEvent`].
-pub fn parse_mpv_line(line: &str) -> Option<MpvEvent> {
+enum ParsedMpvLine {
+    Shutdown,
+    Event(MpvEvent),
+    Ignored,
+}
+
+fn parse_mpv_message(line: &str) -> ParsedMpvLine {
     let trimmed = line.trim();
     if trimmed.is_empty() {
-        return None;
+        return ParsedMpvLine::Ignored;
     }
 
-    let val: Value = serde_json::from_str(trimmed).ok()?;
-    let event_name = val.get("event")?.as_str()?;
+    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+        return ParsedMpvLine::Ignored;
+    };
+    let Some(event_name) = val.get("event").and_then(|e| e.as_str()) else {
+        return ParsedMpvLine::Ignored;
+    };
+    if event_name == "shutdown" {
+        return ParsedMpvLine::Shutdown;
+    }
     if event_name != "property-change" {
-        return None;
+        return ParsedMpvLine::Ignored;
     }
 
-    let prop_name = val.get("name")?.as_str()?;
+    let Some(prop_name) = val.get("name").and_then(|n| n.as_str()) else {
+        return ParsedMpvLine::Ignored;
+    };
     let data = val.get("data");
 
-    match prop_name {
+    let ev = match prop_name {
         "sub-text" => {
             let text = data
                 .and_then(|d| d.as_str())
@@ -307,68 +352,138 @@ pub fn parse_mpv_line(line: &str) -> Option<MpvEvent> {
             data.and_then(|d| d.as_str()).map(ToOwned::to_owned),
         )),
         _ => None,
+    };
+
+    match ev {
+        Some(ev) => ParsedMpvLine::Event(ev),
+        None => ParsedMpvLine::Ignored,
+    }
+}
+
+/// Parses a single newline-delimited JSON line from `mpv`'s IPC socket into an [`MpvEvent`].
+pub fn parse_mpv_line(line: &str) -> Option<MpvEvent> {
+    match parse_mpv_message(line) {
+        ParsedMpvLine::Event(ev) => Some(ev),
+        ParsedMpvLine::Shutdown | ParsedMpvLine::Ignored => None,
     }
 }
 
 /// Returns `true` if `line` is an `mpv` `"shutdown"` event JSON line.
 pub fn is_shutdown_event(line: &str) -> bool {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    serde_json::from_str::<Value>(trimmed)
-        .ok()
-        .and_then(|v| v.get("event").and_then(|e| e.as_str()).map(|s| s == "shutdown"))
-        .unwrap_or(false)
+    matches!(parse_mpv_message(line), ParsedMpvLine::Shutdown)
 }
 
 /// Background `mpv` JSON IPC client.
 #[derive(Clone)]
 pub struct MpvClient {
     cmd_tx: Sender<MpvCommand>,
+    live_time_pos: LiveTimePos,
 }
 
 impl MpvClient {
-    /// Spawns a background IPC connection loop for `socket_path` and returns
+    /// Spawns background IPC connection loop(s) for `socket_path` and returns
     /// `(client, event_receiver)`.
     pub fn connect(socket_path: PathBuf) -> (Self, async_mpsc::UnboundedReceiver<MpvEvent>) {
         let (event_tx, event_rx) = async_mpsc::unbounded_channel();
         let (cmd_tx, cmd_rx) = mpsc::channel::<MpvCommand>();
+        let live_time_pos = LiveTimePos::new();
 
-        thread::Builder::new()
-            .name("mpv-ipc".to_string())
-            .spawn(move || run_ipc_loop(socket_path, cmd_rx, event_tx))
-            .expect("failed to spawn mpv-ipc thread");
+        #[cfg(unix)]
+        {
+            let shared_writer: Arc<Mutex<Option<std::os::unix::net::UnixStream>>> =
+                Arc::new(Mutex::new(None));
+            let writer_slot = shared_writer.clone();
+            thread::Builder::new()
+                .name("mpv-ipc-writer".to_string())
+                .spawn(move || run_ipc_writer(cmd_rx, writer_slot))
+                .expect("failed to spawn mpv-ipc-writer thread");
 
-        (Self { cmd_tx }, event_rx)
+            let live_reader = live_time_pos.clone();
+            thread::Builder::new()
+                .name("mpv-ipc-reader".to_string())
+                .spawn(move || run_ipc_loop(socket_path, shared_writer, live_reader, event_tx))
+                .expect("failed to spawn mpv-ipc-reader thread");
+        }
+
+        #[cfg(not(unix))]
+        {
+            thread::Builder::new()
+                .name("mpv-ipc".to_string())
+                .spawn(move || run_ipc_loop(socket_path, cmd_rx, event_tx))
+                .expect("failed to spawn mpv-ipc thread");
+        }
+
+        (
+            Self {
+                cmd_tx,
+                live_time_pos,
+            },
+            event_rx,
+        )
     }
 
     /// Sends a command to `mpv` (non-blocking).
     pub fn send(&self, cmd: MpvCommand) {
         let _ = self.cmd_tx.send(cmd);
     }
+
+    /// Returns the latest `time-pos` (seconds) observed on the IPC reader thread.
+    pub fn time_pos(&self) -> Option<f64> {
+        self.live_time_pos.get()
+    }
+
+    /// Returns a shareable handle to the lock-free live `time-pos` atomic.
+    pub fn live_time_pos(&self) -> LiveTimePos {
+        self.live_time_pos.clone()
+    }
+}
+
+#[cfg(unix)]
+fn run_ipc_writer(
+    cmd_rx: mpsc::Receiver<MpvCommand>,
+    shared_writer: Arc<Mutex<Option<std::os::unix::net::UnixStream>>>,
+) {
+    use std::io::Write;
+
+    let mut batch = String::new();
+    while let Ok(first) = cmd_rx.recv() {
+        batch.clear();
+        batch.push_str(&first.to_json_line());
+        while let Ok(next) = cmd_rx.try_recv() {
+            batch.push_str(&next.to_json_line());
+        }
+
+        let mut guard = shared_writer.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(writer) = guard.as_mut() {
+            if writer.write_all(batch.as_bytes()).is_err() || writer.flush().is_err() {
+                *guard = None;
+            }
+        }
+    }
 }
 
 #[cfg(unix)]
 fn run_ipc_loop(
     socket_path: PathBuf,
-    cmd_rx: mpsc::Receiver<MpvCommand>,
+    shared_writer: Arc<Mutex<Option<std::os::unix::net::UnixStream>>>,
+    live_time_pos: LiveTimePos,
     event_tx: async_mpsc::UnboundedSender<MpvEvent>,
 ) {
     use std::os::unix::net::UnixStream;
 
     loop {
-        match UnixStream::connect(&socket_path) {
-            Ok(stream) => {
-                let _ = event_tx.send(MpvEvent::Connected);
-                if let Err(err) = handle_connected_stream(stream, &cmd_rx, &event_tx) {
-                    tracing::debug!("mpv IPC stream ended: {err}");
-                }
-                let _ = event_tx.send(MpvEvent::Disconnected);
+        if let Ok(stream) = UnixStream::connect(&socket_path) {
+            if let Err(err) =
+                handle_connected_stream(stream, &shared_writer, &live_time_pos, &event_tx)
+            {
+                tracing::debug!("mpv IPC stream ended: {err}");
             }
-            Err(_) => {
-                while cmd_rx.try_recv().is_ok() {}
-            }
+            *shared_writer.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            live_time_pos.set(None);
+            let _ = event_tx.send(MpvEvent::Disconnected);
+        }
+        if event_tx.is_closed() {
+            break;
         }
         thread::sleep(Duration::from_millis(750));
     }
@@ -387,13 +502,15 @@ fn run_ipc_loop(
 #[cfg(unix)]
 fn handle_connected_stream(
     stream: std::os::unix::net::UnixStream,
-    cmd_rx: &mpsc::Receiver<MpvCommand>,
+    shared_writer: &Arc<Mutex<Option<std::os::unix::net::UnixStream>>>,
+    live_time_pos: &LiveTimePos,
     event_tx: &async_mpsc::UnboundedSender<MpvEvent>,
 ) -> anyhow::Result<()> {
     use std::io::{BufRead, BufReader, Write};
 
     let mut writer = stream.try_clone()?;
-    stream.set_read_timeout(Some(Duration::from_millis(25)))?;
+    let _ = writer.set_write_timeout(Some(Duration::from_millis(500)));
+    stream.set_read_timeout(None)?;
 
     let observe_cmds = [
         r#"{"command":["observe_property",1,"sub-text"]}"#,
@@ -415,35 +532,31 @@ fn handle_connected_stream(
     }
     writer.flush()?;
 
+    *shared_writer.lock().unwrap_or_else(|e| e.into_inner()) = Some(writer);
+    if event_tx.send(MpvEvent::Connected).is_err() {
+        return Ok(());
+    }
+
     let mut reader = BufReader::new(stream);
     let mut line_buf = String::new();
 
     loop {
-        while let Ok(cmd) = cmd_rx.try_recv() {
-            let json_line = cmd.to_json_line();
-            writer.write_all(json_line.as_bytes())?;
-            writer.flush()?;
-        }
-
         line_buf.clear();
         match reader.read_line(&mut line_buf) {
             Ok(0) => return Ok(()),
-            Ok(_) => {
-                if is_shutdown_event(&line_buf) {
-                    return Ok(());
+            Ok(_) => match parse_mpv_message(&line_buf) {
+                ParsedMpvLine::Shutdown => return Ok(()),
+                ParsedMpvLine::Event(MpvEvent::TimePos(pos)) => {
+                    live_time_pos.set(pos);
                 }
-                if let Some(ev) = parse_mpv_line(&line_buf) {
+                ParsedMpvLine::Event(ev) => {
                     if event_tx.send(ev).is_err() {
                         return Ok(());
                     }
                 }
-            }
-            Err(err)
-                if err.kind() == std::io::ErrorKind::WouldBlock
-                    || err.kind() == std::io::ErrorKind::TimedOut =>
-            {
-                continue;
-            }
+                ParsedMpvLine::Ignored => {}
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(err) => return Err(err.into()),
         }
     }
@@ -630,5 +743,30 @@ mod tests {
         assert!(is_shutdown_event(r#"{"event":"shutdown"}"#));
         assert!(!is_shutdown_event(r#"{"event":"file-loaded"}"#));
         assert!(!is_shutdown_event(""));
+    }
+
+    #[test]
+    fn live_time_pos_stores_finite_values_and_none() {
+        use super::LiveTimePos;
+
+        let live = LiveTimePos::new();
+        assert_eq!(live.get(), None);
+
+        live.set(Some(12.345));
+        assert_eq!(live.get(), Some(12.345));
+
+        live.set(Some(0.0));
+        assert_eq!(live.get(), Some(0.0));
+
+        live.set(Some(f64::NAN));
+        assert_eq!(live.get(), None);
+
+        live.set(Some(f64::INFINITY));
+        assert_eq!(live.get(), None);
+
+        live.set(Some(99.5));
+        assert_eq!(live.get(), Some(99.5));
+        live.set(None);
+        assert_eq!(live.get(), None);
     }
 }

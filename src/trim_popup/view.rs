@@ -306,7 +306,10 @@ pub(super) fn render_nudge_row(
                         .label("Now")
                         .tooltip(now_tip)
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            let pos = this.shared_mpv_state.borrow().time_pos;
+                            let pos = this
+                                .mpv_client
+                                .time_pos()
+                                .or_else(|| this.shared_mpv_state.borrow().time_pos);
                             if let Some(pos) = pos {
                                 if is_start {
                                     this.set_start(pos, window, cx);

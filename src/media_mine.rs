@@ -111,16 +111,22 @@ impl LookupBackend {
                         matched_text,
                         matched_byte_len,
                         entries_json,
-                    } => Ok(Some((
-                        char_start,
-                        LookupOutcome {
-                            query,
-                            matched_text,
-                            matched_byte_len,
-                            entries: yomichan_ipc::decode_entries(&entries_json),
-                            segments: Vec::new(),
-                        },
-                    ))),
+                    } => {
+                        let entries = yomichan_ipc::decode_entries(&entries_json);
+                        let parsed_doms = (!entries.is_empty())
+                            .then(|| yomichan_gpui::service::parse_outcome_doms(&entries));
+                        Ok(Some((
+                            char_start,
+                            LookupOutcome {
+                                query,
+                                matched_text,
+                                matched_byte_len,
+                                entries,
+                                segments: Vec::new(),
+                                parsed_doms,
+                            },
+                        )))
+                    }
                     IpcResponse::Error { message } => anyhow::bail!(message),
                     other => anyhow::bail!("unexpected IPC lookup response: {other:?}"),
                 }
@@ -137,13 +143,19 @@ impl LookupBackend {
                     matched_text,
                     matched_byte_len,
                     entries_json,
-                } => Ok(LookupOutcome {
-                    query,
-                    matched_text,
-                    matched_byte_len,
-                    entries: yomichan_ipc::decode_entries(&entries_json),
-                    segments: Vec::new(),
-                }),
+                } => {
+                    let entries = yomichan_ipc::decode_entries(&entries_json);
+                    let parsed_doms = (!entries.is_empty())
+                        .then(|| yomichan_gpui::service::parse_outcome_doms(&entries));
+                    Ok(LookupOutcome {
+                        query,
+                        matched_text,
+                        matched_byte_len,
+                        entries,
+                        segments: Vec::new(),
+                        parsed_doms,
+                    })
+                }
                 IpcResponse::Error { message } => anyhow::bail!(message),
                 other => anyhow::bail!("unexpected IPC lookup response: {other:?}"),
             },

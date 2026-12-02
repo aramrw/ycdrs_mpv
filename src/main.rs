@@ -6,6 +6,9 @@ mod overlay;
 mod sub_tracks;
 mod trim_popup;
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};

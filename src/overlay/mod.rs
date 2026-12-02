@@ -708,13 +708,22 @@ impl MpvOverlayView {
         self.hide_all_popups(cx);
 
         let now = Instant::now();
+        let live_pos = self
+            .mpv_client
+            .time_pos()
+            .or(self.mpv_state.time_pos)
+            .or_else(|| self.shared_mpv_state.borrow().time_pos);
+        if let (Some(p), Some(pos)) = (self.pending_seek, live_pos) {
+            if ((pos - p.target).abs() <= 0.15
+                && (pos - p.target).abs() < (pos - p.origin).abs())
+                || now.duration_since(p.at) >= Duration::from_millis(650)
+            {
+                self.pending_seek = None;
+            }
+        }
         let pending_pos = self
             .pending_seek
             .and_then(|p| (now.duration_since(p.at) < Duration::from_millis(650)).then_some(p.target));
-        let live_pos = self
-            .mpv_state
-            .time_pos
-            .or_else(|| self.shared_mpv_state.borrow().time_pos);
         let current_pos = pending_pos.or(live_pos);
 
         if !self.cues.is_empty() {
@@ -770,9 +779,11 @@ impl MpvOverlayView {
         let cfg = self.config.get();
         let mut state = self.mpv_state.clone();
         let live_state = self.shared_mpv_state.borrow().clone();
-        if state.time_pos.is_none() {
-            state.time_pos = live_state.time_pos;
-        }
+        state.time_pos = self
+            .mpv_client
+            .time_pos()
+            .or(live_state.time_pos)
+            .or(state.time_pos);
         if state.active_sub_track.is_none() {
             state.active_sub_track = live_state.active_sub_track;
         }
