@@ -15,7 +15,7 @@ use gpui_kit::{
 use crate::config::{MediaImageFormat, MpvConfig, TrimPopupMode};
 use crate::mpv_ipc::MpvCommand;
 
-use super::ConfigWindowView;
+use super::{ConfigWindowView, KeybindTarget};
 
 fn choice_btn(
     id: &'static str,
@@ -151,7 +151,7 @@ pub(super) fn render_trim_section(
                                 .border_color(theme.border)
                                 .text_xs()
                                 .text_color(theme.foreground)
-                                .child(if view.recording_keybind {
+                                .child(if view.recording_keybind == Some(KeybindTarget::TrimPopup) {
                                     SharedString::from("Press key…")
                                 } else if cfg.trim_popup_keybind.is_empty() {
                                     SharedString::from("(none)")
@@ -163,13 +163,18 @@ pub(super) fn render_trim_section(
                             Button::new("cfg-record-key")
                                 .xsmall()
                                 .outline()
-                                .label(if view.recording_keybind {
+                                .label(if view.recording_keybind == Some(KeybindTarget::TrimPopup) {
                                     "Cancel"
                                 } else {
                                     "Record Key"
                                 })
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    this.recording_keybind = !this.recording_keybind;
+                                    this.recording_keybind =
+                                        if this.recording_keybind == Some(KeybindTarget::TrimPopup) {
+                                            None
+                                        } else {
+                                            Some(KeybindTarget::TrimPopup)
+                                        };
                                     window.focus(&this.focus_handle, cx);
                                     cx.notify();
                                 })),
@@ -180,12 +185,99 @@ pub(super) fn render_trim_section(
                                 .ghost()
                                 .label("Reset (m)")
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.recording_keybind = false;
+                                    this.recording_keybind = None;
                                     this.apply_update(cx, |c| {
                                         c.trim_popup_keybind = "m".to_string()
                                     });
                                 })),
                         ),
+                ),
+        )
+        .child(
+            v_flex()
+                .gap_1()
+                .pt_1()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("Custom Recording Keybind"),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(theme.background)
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .text_xs()
+                                        .text_color(theme.foreground)
+                                        .child(
+                                            if view.recording_keybind
+                                                == Some(KeybindTarget::RecordClip)
+                                            {
+                                                SharedString::from("Press key…")
+                                            } else if cfg.record_clip_keybind.is_empty() {
+                                                SharedString::from("(none)")
+                                            } else {
+                                                SharedString::from(cfg.record_clip_keybind.clone())
+                                            },
+                                        ),
+                                )
+                                .child(
+                                    Button::new("cfg-record-clip-key")
+                                        .xsmall()
+                                        .outline()
+                                        .label(
+                                            if view.recording_keybind
+                                                == Some(KeybindTarget::RecordClip)
+                                            {
+                                                "Cancel"
+                                            } else {
+                                                "Record Key"
+                                            },
+                                        )
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.recording_keybind = if this.recording_keybind
+                                                == Some(KeybindTarget::RecordClip)
+                                            {
+                                                None
+                                            } else {
+                                                Some(KeybindTarget::RecordClip)
+                                            };
+                                            window.focus(&this.focus_handle, cx);
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("cfg-reset-clip-key")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("Reset (r)")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.recording_keybind = None;
+                                            this.apply_update(cx, |c| {
+                                                c.record_clip_keybind = "r".to_string()
+                                            });
+                                        })),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("Press once to start recording, press again to stop and open the trim popup."),
                 ),
         )
         .into_any_element()

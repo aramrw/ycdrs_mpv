@@ -16,11 +16,17 @@ use sections::{
     render_trim_section,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum KeybindTarget {
+    TrimPopup,
+    RecordClip,
+}
+
 /// Overlay settings window (`mpv_config.json`) opened from the subtitle bar's gear button.
 pub struct ConfigWindowView {
     config: SharedMpvConfig,
     mpv_client: MpvClient,
-    recording_keybind: bool,
+    pub(super) recording_keybind: Option<KeybindTarget>,
     focus_handle: FocusHandle,
     on_changed: Rc<dyn Fn(&mut App)>,
 }
@@ -49,7 +55,7 @@ impl ConfigWindowView {
         Self {
             config,
             mpv_client,
-            recording_keybind: false,
+            recording_keybind: None,
             focus_handle,
             on_changed,
         }
@@ -68,20 +74,23 @@ impl ConfigWindowView {
             && !ev.keystroke.modifiers.alt
         {
             cx.stop_propagation();
-            if self.recording_keybind {
-                self.recording_keybind = false;
+            if self.recording_keybind.is_some() {
+                self.recording_keybind = None;
                 cx.notify();
             } else {
                 window.remove_window();
             }
             return;
         }
-        if !self.recording_keybind {
+        let Some(target) = self.recording_keybind else {
             return;
-        }
+        };
         if let Some(spec) = format_keybind(ev) {
-            self.recording_keybind = false;
-            self.apply_update(cx, |cfg| cfg.trim_popup_keybind = spec);
+            self.recording_keybind = None;
+            self.apply_update(cx, |cfg| match target {
+                KeybindTarget::TrimPopup => cfg.trim_popup_keybind = spec,
+                KeybindTarget::RecordClip => cfg.record_clip_keybind = spec,
+            });
         }
     }
 }

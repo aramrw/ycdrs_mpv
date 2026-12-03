@@ -13,6 +13,7 @@ use gpui_kit::{
 use yomichan_gpui::HoverText;
 
 use crate::config::MpvConfig;
+use crate::media_mine::format_ts_10ms;
 
 use super::MpvOverlayView;
 
@@ -41,36 +42,53 @@ pub(super) fn render_controls_slot(
         format!("{:+.2}s", view.mpv_state.sub_delay)
     };
 
+    let recording_elapsed = view.recording_start_sec.map(|start| {
+        let now = view
+            .mpv_client
+            .time_pos()
+            .or(view.mpv_state.time_pos)
+            .unwrap_or(start);
+        format_ts_10ms((now - start).abs())
+    });
+
     if !cfg.controls_visible {
-        return Some(
+        let mut row = h_flex().h(px(28.0)).items_center().justify_center().gap_1p5();
+        if let Some(elapsed) = recording_elapsed {
+            row = row.child(
+                Button::new("rec-pill-collapsed")
+                    .danger()
+                    .xsmall()
+                    .label(format!("REC {elapsed}"))
+                    .tooltip("Stop recording & open trim popup")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_custom_recording(cx);
+                        window.focus(&this.focus_handle, cx);
+                    })),
+            );
+        }
+        row = row.child(
             h_flex()
-                .h(px(28.0))
+                .id("show-controls-btn")
                 .items_center()
-                .justify_center()
+                .gap_1()
+                .px_2()
+                .py_0p5()
+                .rounded_full()
+                .bg(rgba(0x0f111766))
+                .hover(|s| s.bg(rgba(0x0f1117cc)))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_controls(cx);
+                    window.focus(&this.focus_handle, cx);
+                }))
+                .child(div().size(px(7.0)).rounded_full().bg(status_dot_color))
                 .child(
-                    h_flex()
-                        .id("show-controls-btn")
-                        .items_center()
-                        .gap_1()
-                        .px_2()
-                        .py_0p5()
-                        .rounded_full()
-                        .bg(rgba(0x0f111766))
-                        .hover(|s| s.bg(rgba(0x0f1117cc)))
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.toggle_controls(cx);
-                            window.focus(&this.focus_handle, cx);
-                        }))
-                        .child(div().size(px(7.0)).rounded_full().bg(status_dot_color))
-                        .child(
-                            Icon::new(IconName::ChevronUp)
-                                .size(px(12.0))
-                                .text_color(gpui_kit::rgb(0xa1a1aa)),
-                        ),
-                )
-                .into_any_element(),
+                    Icon::new(IconName::ChevronUp)
+                        .size(px(12.0))
+                        .text_color(gpui_kit::rgb(0xa1a1aa)),
+                ),
         );
+        return Some(row.into_any_element());
     }
 
     let mut pill = h_flex()
@@ -233,7 +251,43 @@ pub(super) fn render_controls_slot(
         format!("Trim & mine clip ({})", cfg.trim_popup_keybind)
     };
 
+    let rec_btn = if let Some(elapsed) = recording_elapsed {
+        let stop_tip = if cfg.record_clip_keybind.is_empty() {
+            "Stop recording & open trim popup · Esc to cancel".to_string()
+        } else {
+            format!(
+                "Stop recording & open trim popup ({}) · Esc to cancel",
+                cfg.record_clip_keybind
+            )
+        };
+        Button::new("rec-toggle-btn")
+            .xsmall()
+            .danger()
+            .label(format!("● REC {elapsed}"))
+            .tooltip(stop_tip)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_custom_recording(cx);
+                window.focus(&this.focus_handle, cx);
+            }))
+    } else {
+        let start_tip = if cfg.record_clip_keybind.is_empty() {
+            "Start custom recording".to_string()
+        } else {
+            format!("Start custom recording ({})", cfg.record_clip_keybind)
+        };
+        Button::new("rec-toggle-btn")
+            .xsmall()
+            .outline()
+            .label("● Rec")
+            .tooltip(start_tip)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_custom_recording(cx);
+                window.focus(&this.focus_handle, cx);
+            }))
+    };
+
     pill = pill
+        .child(rec_btn)
         .child(
             Button::new("open-trim-btn")
                 .xsmall()

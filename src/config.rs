@@ -43,6 +43,9 @@ fn default_true() -> bool {
 fn default_keybind() -> String {
     "m".to_string()
 }
+fn default_record_keybind() -> String {
+    "r".to_string()
+}
 fn default_fps() -> u32 {
     12
 }
@@ -72,6 +75,8 @@ pub struct MpvConfig {
     pub trim_popup_mode: TrimPopupMode,
     #[serde(default = "default_keybind")]
     pub trim_popup_keybind: String,
+    #[serde(default = "default_record_keybind")]
+    pub record_clip_keybind: String,
     pub image_format: MediaImageFormat,
     #[serde(default = "default_fps")]
     pub anim_fps: u32,
@@ -108,6 +113,7 @@ impl Default for MpvConfig {
             controls_visible: true,
             trim_popup_mode: TrimPopupMode::Always,
             trim_popup_keybind: default_keybind(),
+            record_clip_keybind: default_record_keybind(),
             image_format: MediaImageFormat::StillJpeg,
             anim_fps: default_fps(),
             media_width: default_width(),
@@ -333,12 +339,14 @@ mod tests {
         let store = SharedMpvConfig::load_or_default(path.clone(), false);
         assert_eq!(store.get().trim_popup_mode, TrimPopupMode::Always);
         assert_eq!(store.get().trim_popup_keybind, "m");
+        assert_eq!(store.get().record_clip_keybind, "r");
         assert_eq!(store.get().image_format, MediaImageFormat::StillJpeg);
         assert_eq!(store.get().last_video_path, None);
 
         store.update(|c| {
             c.trim_popup_mode = TrimPopupMode::HotkeyOnly;
             c.trim_popup_keybind = "cmd-shift-t".to_string();
+            c.record_clip_keybind = "cmd-shift-r".to_string();
             c.image_format = MediaImageFormat::AnimatedWebp;
             c.anim_fps = 15;
             c.media_width = 480;

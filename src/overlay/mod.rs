@@ -23,7 +23,7 @@ use crate::media_mine::{ClipExtractOptions, LookupBackend};
 use crate::mpv_ipc::{MpvClient, MpvCommand, MpvEvent, MpvState, SubtitleTrackInfo};
 use crate::mpv_launcher::collect_videos_in_folder;
 use crate::sub_tracks::{
-    SubtitleCue, find_subtitle_seek_target, load_subtitle_cues,
+    SubtitleCue, find_subtitle_seek_target, load_subtitle_cues, merge_cues_in_range,
 };
 use crate::trim_popup::{TrimPopupRequest, TrimPopupView};
 
@@ -112,6 +112,8 @@ pub struct MpvOverlayView {
     cues_key: Option<CueCacheKey>,
     cues_gen: u64,
     pending_seek: Option<PendingSeek>,
+    pub(super) recording_start_sec: Option<f64>,
+    recording_tick_task: Option<Task<()>>,
 }
 
 impl MpvOverlayView {
@@ -177,6 +179,8 @@ impl MpvOverlayView {
             cues_key: None,
             cues_gen: 0,
             pending_seek: None,
+            recording_start_sec: None,
+            recording_tick_task: None,
         };
         view.maybe_reload_cues(cx);
         view
@@ -245,6 +249,7 @@ impl MpvOverlayView {
                 self.cues_key = None;
                 self.pending_seek = None;
                 self.cues_gen = self.cues_gen.wrapping_add(1);
+                self.cancel_custom_recording(cx);
             }
             MpvEvent::Connected
             | MpvEvent::MediaPath(_)
@@ -591,6 +596,7 @@ impl MpvOverlayView {
             self.mpv_client.send(MpvCommand::SetPause(false));
             self.paused_by_us = false;
         }
+        self.cancel_custom_recording(cx);
 
         if changed {
             cx.notify();
@@ -684,6 +690,88 @@ impl MpvOverlayView {
 
     fn toggle_controls(&mut self, cx: &mut Context<Self>) {
         self.config.update(|c| c.controls_visible = !c.controls_visible);
+        cx.notify();
+    }
+
+    pub(super) fn cancel_custom_recording(&mut self, cx: &mut Context<Self>) {
+        self.recording_tick_task.take();
+        if self.recording_start_sec.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn toggle_custom_recording(&mut self, cx: &mut Context<Self>) {
+        if !self.mpv_state.connected {
+            return;
+        }
+
+        let live_pos = self
+            .mpv_client
+            .time_pos()
+            .or(self.mpv_state.time_pos)
+            .or_else(|| self.shared_mpv_state.borrow().time_pos);
+
+        if let Some(raw_start) = self.recording_start_sec.take() {
+            self.recording_tick_task.take();
+            let (start_sec, end_sec) =
+                finalize_recording_range(raw_start, live_pos.unwrap_or(raw_start));
+
+            let mut mpv_state = self.mpv_state.clone();
+            let live_state = self.shared_mpv_state.borrow().clone();
+            mpv_state.time_pos = live_pos.or(live_state.time_pos).or(mpv_state.time_pos);
+            if mpv_state.active_sub_track.is_none() {
+                mpv_state.active_sub_track = live_state.active_sub_track;
+            }
+
+            let merged = merge_cues_in_range(&self.cues, start_sec, end_sec, mpv_state.sub_delay).0;
+            let initial_sentence = if merged.is_empty() {
+                mpv_state.sub_text.clone()
+            } else {
+                merged
+            };
+
+            let req = TrimPopupRequest {
+                entry_idx: None,
+                entry: None,
+                initial_term: self.last_hovered_term.clone(),
+                initial_sentence,
+                start_sec,
+                end_sec,
+                mpv_state,
+            };
+            self.open_trim_popup(Some(req), cx);
+            cx.notify();
+            return;
+        }
+
+        let start = live_pos.unwrap_or(0.0).max(0.0);
+        self.recording_start_sec = Some(start);
+        self.hide_all_popups(cx);
+        self.recording_tick_task =
+            Some(cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let mut cx = cx.clone();
+                async move {
+                    loop {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(100))
+                            .await;
+                        let keep_going = this
+                            .update(&mut cx, |this, cx| {
+                                if this.recording_start_sec.is_some() {
+                                    cx.notify();
+                                    true
+                                } else {
+                                    this.recording_tick_task = None;
+                                    false
+                                }
+                            })
+                            .unwrap_or(false);
+                        if !keep_going {
+                            break;
+                        }
+                    }
+                }
+            }));
         cx.notify();
     }
 
@@ -972,7 +1060,9 @@ impl Render for MpvOverlayView {
             }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 let cfg = this.config.get();
-                if cfg.trim_popup_mode != TrimPopupMode::Never
+                if matches_keybind(ev, &cfg.record_clip_keybind) {
+                    this.toggle_custom_recording(cx);
+                } else if cfg.trim_popup_mode != TrimPopupMode::Never
                     && matches_keybind(ev, &cfg.trim_popup_keybind)
                 {
                     this.open_trim_popup(None, cx);
@@ -1066,4 +1156,26 @@ fn hovered_token_at(text: &str, start_byte: usize) -> &str {
         }
     }
     &rest[..end]
+}
+
+pub(super) fn finalize_recording_range(start: f64, end: f64) -> (f64, f64) {
+    let a = start.max(0.0);
+    let b = end.max(0.0);
+    let (s, e) = if b < a { (b, a) } else { (a, b) };
+    (s, e.max(s + 0.10))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::finalize_recording_range;
+
+    #[test]
+    fn finalizes_recording_range_bounds_and_min_duration() {
+        assert_eq!(finalize_recording_range(12.0, 15.5), (12.0, 15.5));
+        assert_eq!(finalize_recording_range(15.5, 12.0), (12.0, 15.5));
+        assert_eq!(finalize_recording_range(-2.0, 3.0), (0.0, 3.0));
+        let (s, e) = finalize_recording_range(5.0, 5.02);
+        assert_eq!(s, 5.0);
+        assert!((e - 5.10).abs() < 1e-6);
+    }
 }
