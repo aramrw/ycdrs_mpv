@@ -58,6 +58,11 @@ pub fn effective_anim_end(start: f64, end: f64, anim_max_duration_ms: u32) -> f6
     }
 }
 
+const MEDIA_EXTENSIONS: &[&str] = &[
+    "mkv", "mp4", "webm", "mov", "avi", "m4v", "ts", "m2ts", "flv", "wmv", "ogv", "mpg", "mpeg",
+    "mp3", "m4a", "flac", "ogg", "opus", "wav",
+];
+
 /// Formats seconds to `MM:SS.cc` (or `H:MM:SS.cc`) with 10ms precision.
 pub fn format_ts_10ms(sec: f64) -> String {
     let clamped = sec.max(0.0);
@@ -72,6 +77,112 @@ pub fn format_ts_10ms(sec: f64) -> String {
     } else {
         format!("{m:02}:{s:02}.{cs:02}")
     }
+}
+
+/// Formats seconds to `MM:SS` (or `H:MM:SS`) rounded to the nearest whole second for Anki tags.
+pub fn format_tag_time(sec: f64) -> String {
+    let clamped = sec.max(0.0);
+    let total_secs = clamped.round() as u64;
+    let s = total_secs % 60;
+    let m = (total_secs / 60) % 60;
+    let h = total_secs / 3600;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
+fn strip_extension(name: &str, known_only: bool) -> &str {
+    let path = Path::new(name);
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return name;
+    };
+    let should_strip = if known_only {
+        MEDIA_EXTENSIONS
+            .iter()
+            .any(|known| ext.eq_ignore_ascii_case(known))
+    } else {
+        !ext.is_empty() && ext.len() <= 5 && ext.chars().all(|c| c.is_ascii_alphanumeric())
+    };
+    if should_strip {
+        path.file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(name)
+    } else {
+        name
+    }
+}
+
+fn extract_video_name(mpv_state: &MpvState) -> Option<&str> {
+    if let Some(path) = mpv_state
+        .media_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains("://"))
+    {
+        if let Some(file_name) = Path::new(path).file_name().and_then(|n| n.to_str()) {
+            let stripped = strip_extension(file_name, false);
+            if !stripped.is_empty() {
+                return Some(stripped);
+            }
+        }
+    }
+
+    mpv_state
+        .media_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|title| strip_extension(title, true))
+        .filter(|s| !s.is_empty())
+}
+
+fn sanitize_tag_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_underscore = false;
+
+    for ch in raw.chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            prev_underscore = false;
+        } else if !out.is_empty() && !prev_underscore {
+            out.push('_');
+            prev_underscore = true;
+        }
+    }
+
+    if prev_underscore {
+        out.pop();
+    }
+    out
+}
+
+/// Builds a `<sanitized_video_name>_<MM:SS>` Anki tag (or just `<sanitized_video_name>` when
+/// no finite timestamp is available).
+pub fn video_source_tag(mpv_state: &MpvState, timestamp_sec: Option<f64>) -> Option<String> {
+    let name = sanitize_tag_segment(extract_video_name(mpv_state)?);
+    if name.is_empty() {
+        return None;
+    }
+    match timestamp_sec.filter(|s| s.is_finite()) {
+        Some(sec) => Some(format!("{name}_{}", format_tag_time(sec))),
+        None => Some(name),
+    }
+}
+
+/// Builds deduplicated tags (`["mpv", "<video>_<time>"]`) for a note mined from `mpv`.
+pub fn build_mpv_tags(mpv_state: &MpvState, timestamp_sec: Option<f64>) -> Vec<String> {
+    let mut tags = vec!["mpv".to_string()];
+    if let Some(source_tag) = video_source_tag(mpv_state, timestamp_sec) {
+        if !tags.contains(&source_tag) {
+            tags.push(source_tag);
+        }
+    }
+    tags
 }
 
 /// Host IPC backend connecting `yomichan-mpv` to a running `yomichan-app` instance.
@@ -127,8 +238,13 @@ impl LookupBackend {
             Some(c) => extract_media(mpv_state, c),
             None => ExtractedMedia::default(),
         };
+        let timestamp_sec = clip
+            .map(|c| c.start_sec)
+            .or(mpv_state.sub_start)
+            .or(mpv_state.time_pos);
+        let tags = build_mpv_tags(mpv_state, timestamp_sec);
 
-        self.submit_entry_with_media(entry, sentence, &media)
+        self.submit_entry_with_media(entry, sentence, &media, tags)
     }
 
     pub fn mine_clip_card(
@@ -139,13 +255,15 @@ impl LookupBackend {
         config: &MpvConfig,
         clip: &ClipExtractOptions,
     ) -> anyhow::Result<String> {
+        let _ = config;
+        let tags = build_mpv_tags(mpv_state, Some(clip.start_sec));
         let trimmed_term = term.trim();
         if !trimmed_term.is_empty() {
             if let Ok(outcome) = self.lookup_query(trimmed_term) {
                 if let Some(entry) = outcome.entries.into_iter().next() {
                     let media = extract_media(mpv_state, clip);
                     let sentence_opt = (!sentence.trim().is_empty()).then_some(sentence);
-                    return self.submit_entry_with_media(&entry, sentence_opt, &media);
+                    return self.submit_entry_with_media(&entry, sentence_opt, &media, tags);
                 }
             }
         }
@@ -158,7 +276,7 @@ impl LookupBackend {
             sentence: (!sentence.trim().is_empty()).then(|| sentence.to_string()),
             audio_path: media.audio.as_deref().and_then(|p| p.to_str()).map(ToOwned::to_owned),
             image_path: media.image.as_deref().and_then(|p| p.to_str()).map(ToOwned::to_owned),
-            tags: vec!["mpv".to_string()],
+            tags,
             serialized_entry_json: None,
             profile: None,
         };
@@ -172,6 +290,7 @@ impl LookupBackend {
         entry: &TermDictionaryEntry,
         sentence: Option<&str>,
         media: &ExtractedMedia,
+        tags: Vec<String>,
     ) -> anyhow::Result<String> {
         let mut payload = payload_from_entry(
             entry,
@@ -179,7 +298,11 @@ impl LookupBackend {
             media.audio.as_deref().and_then(|p| p.to_str()),
             media.image.as_deref().and_then(|p| p.to_str()),
         );
-        payload.tags.push("mpv".to_string());
+        for tag in tags {
+            if !payload.tags.contains(&tag) {
+                payload.tags.push(tag);
+            }
+        }
         self.0.queue_anki_draft(payload)?;
         Ok("Sent to Host".to_string())
     }
@@ -480,7 +603,16 @@ fn run_tool(program: &str, args: &[String]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{effective_anim_end, format_ts_10ms};
+    use std::sync::{Arc, Mutex};
+
+    use yomichan_ipc::{DraftNotePayload, IpcClient, IpcRequest, IpcResponse, IpcServer};
+
+    use super::{
+        ClipExtractOptions, LookupBackend, build_mpv_tags, effective_anim_end, format_tag_time,
+        format_ts_10ms, video_source_tag,
+    };
+    use crate::config::{MediaImageFormat, MpvConfig};
+    use crate::mpv_ipc::MpvState;
 
     #[test]
     fn formats_timestamps_to_10ms() {
@@ -491,9 +623,147 @@ mod tests {
     }
 
     #[test]
+    fn formats_tag_times_to_whole_seconds() {
+        assert_eq!(format_tag_time(-2.5), "00:00");
+        assert_eq!(format_tag_time(0.0), "00:00");
+        assert_eq!(format_tag_time(12.4), "00:12");
+        assert_eq!(format_tag_time(12.6), "00:13");
+        assert_eq!(format_tag_time(323.0), "05:23");
+        assert_eq!(format_tag_time(3723.4), "1:02:03");
+    }
+
+    #[test]
+    fn builds_video_source_tags_for_local_streams_and_edge_cases() {
+        let local = MpvState {
+            media_path: Some("/Videos/Full Metal Alchemist Episode 1.mkv".to_string()),
+            media_title: Some("Ignored Title".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_mpv_tags(&local, Some(323.0)),
+            vec![
+                "mpv".to_string(),
+                "full_metal_alchemist_episode_1_05:23".to_string()
+            ]
+        );
+
+        let release_style = MpvState {
+            media_path: Some("[SubsPlease] Fullmetal Alchemist - 01 (1080p).mkv".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            video_source_tag(&release_style, Some(65.0)).as_deref(),
+            Some("subsplease_fullmetal_alchemist_01_1080p_01:05")
+        );
+
+        let stream = MpvState {
+            media_path: Some("https://example.com/watch?v=abc123".to_string()),
+            media_title: Some("Full Metal Alchemist Episode 1.mkv".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            video_source_tag(&stream, Some(323.0)).as_deref(),
+            Some("full_metal_alchemist_episode_1_05:23")
+        );
+
+        let title_with_dots = MpvState {
+            media_path: Some("https://example.com/stream".to_string()),
+            media_title: Some("Dr. Stone Vol.1".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            video_source_tag(&title_with_dots, Some(90.0)).as_deref(),
+            Some("dr_stone_vol_1_01:30")
+        );
+
+        let unicode = MpvState {
+            media_path: Some("鋼の錬金術師 第1話.mkv".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            video_source_tag(&unicode, Some(125.0)).as_deref(),
+            Some("鋼の錬金術師_第1話_02:05")
+        );
+
+        assert_eq!(
+            build_mpv_tags(&local, None),
+            vec!["mpv".to_string(), "full_metal_alchemist_episode_1".to_string()]
+        );
+        assert_eq!(
+            build_mpv_tags(&local, Some(f64::NAN)),
+            vec!["mpv".to_string(), "full_metal_alchemist_episode_1".to_string()]
+        );
+        assert_eq!(build_mpv_tags(&MpvState::default(), Some(323.0)), vec!["mpv".to_string()]);
+
+        let named_mpv = MpvState {
+            media_path: Some("/tmp/mpv.mkv".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(build_mpv_tags(&named_mpv, None), vec!["mpv".to_string()]);
+    }
+
+    #[test]
     fn caps_animation_end_duration() {
         assert!((effective_anim_end(10.0, 16.0, 0) - 16.0).abs() < 1e-6);
         assert!((effective_anim_end(10.0, 11.2, 2500) - 11.2).abs() < 1e-6);
         assert!((effective_anim_end(10.0, 16.0, 2500) - 12.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mine_clip_card_sends_video_and_timestamp_tag_over_ipc() {
+        let captured: Arc<Mutex<Vec<DraftNotePayload>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_srv = captured.clone();
+
+        let server = IpcServer::start(
+            "127.0.0.1:0",
+            Arc::new(move |req| match req {
+                IpcRequest::Lookup { text, .. } => IpcResponse::LookupResult {
+                    query: text,
+                    matched_text: String::new(),
+                    matched_byte_len: 0,
+                    entries_json: Vec::new(),
+                },
+                IpcRequest::QueueAnkiDraft { draft } => {
+                    captured_srv.lock().unwrap().push(draft);
+                    IpcResponse::DraftQueued { id: 1 }
+                }
+                other => IpcResponse::Error {
+                    message: format!("unexpected request: {other:?}"),
+                },
+            }),
+        )
+        .expect("start mock IPC server");
+
+        let backend = LookupBackend::new(IpcClient::new(server.local_addr().to_string()));
+        let mpv_state = MpvState {
+            media_path: Some("/anime/Full Metal Alchemist Episode 1.mkv".to_string()),
+            ..Default::default()
+        };
+        let config = MpvConfig::default();
+        let clip = ClipExtractOptions {
+            start_sec: 323.0,
+            end_sec: 326.0,
+            image_format: MediaImageFormat::StillJpeg,
+            anim_fps: 12,
+            media_width: 640,
+            anim_max_duration_ms: 0,
+            record_audio: false,
+            record_image: false,
+        };
+
+        let status = backend
+            .mine_clip_card("錬金術", "等価交換だ", &mpv_state, &config, &clip)
+            .expect("mine_clip_card succeeds");
+        assert_eq!(status, "Sent to Host");
+
+        let drafts = captured.lock().unwrap();
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(
+            drafts[0].tags,
+            vec![
+                "mpv".to_string(),
+                "full_metal_alchemist_episode_1_05:23".to_string()
+            ]
+        );
     }
 }

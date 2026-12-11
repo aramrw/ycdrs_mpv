@@ -747,6 +747,14 @@ impl MpvOverlayView {
         let start = live_pos.unwrap_or(0.0).max(0.0);
         self.recording_start_sec = Some(start);
         self.hide_all_popups(cx);
+        if self.mpv_state.paused || self.shared_mpv_state.borrow().paused {
+            self.mpv_client.send(MpvCommand::SetPause(false));
+            self.mpv_state.paused = false;
+            self.paused_by_us = false;
+            self.hover_task.take();
+            self.highlight_range = None;
+            self.last_hovered_char_start = None;
+        }
         self.recording_tick_task =
             Some(cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
                 let mut cx = cx.clone();
