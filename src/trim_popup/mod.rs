@@ -44,6 +44,12 @@ pub struct TrimPopupRequest {
 /// Callback invoked once mining succeeds (`(entry_idx, status_message, cx)`).
 pub type TrimDoneCallback = Rc<dyn Fn(Option<usize>, String, &mut App)>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TrimSubmitAction {
+    MineNew,
+    UpdateLast,
+}
+
 /// asbplayer-style clip trim & live preview popup with 10ms precision.
 pub struct TrimPopupView {
     backend: LookupBackend,
@@ -73,6 +79,7 @@ pub struct TrimPopupView {
     warm_gen: u64,
     warm_task: Option<Task<()>>,
     is_mining: bool,
+    active_action: Option<TrimSubmitAction>,
     status_msg: Option<String>,
     on_done: Option<TrimDoneCallback>,
     focus_handle: FocusHandle,
@@ -286,6 +293,7 @@ impl TrimPopupView {
             warm_gen: 0,
             warm_task: None,
             is_mining: false,
+            active_action: None,
             status_msg: None,
             on_done,
             focus_handle,
@@ -512,7 +520,12 @@ impl TrimPopupView {
         window.remove_window();
     }
 
-    fn mine_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn submit_now(
+        &mut self,
+        action: TrimSubmitAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.is_mining {
             return;
         }
@@ -526,7 +539,11 @@ impl TrimPopupView {
         }
 
         self.is_mining = true;
-        self.status_msg = Some("Encoding clip…".to_string());
+        self.active_action = Some(action);
+        self.status_msg = Some(match action {
+            TrimSubmitAction::MineNew => "Encoding clip…".to_string(),
+            TrimSubmitAction::UpdateLast => "Updating last card…".to_string(),
+        });
         cx.notify();
 
         let cfg = self.config.get();
@@ -556,12 +573,25 @@ impl TrimPopupView {
                 let res = cx
                     .background_executor()
                     .spawn(async move {
-                        if let Some(entry) = entry {
-                            let sentence_opt =
-                                (!sentence.trim().is_empty()).then_some(sentence.as_str());
-                            backend.mine_entry(&entry, sentence_opt, &mpv_state, &cfg, Some(&clip))
-                        } else {
-                            backend.mine_clip_card(&term, &sentence, &mpv_state, &cfg, &clip)
+                        match action {
+                            TrimSubmitAction::MineNew => {
+                                if let Some(entry) = entry {
+                                    let sentence_opt =
+                                        (!sentence.trim().is_empty()).then_some(sentence.as_str());
+                                    backend.mine_entry(
+                                        &entry,
+                                        sentence_opt,
+                                        &mpv_state,
+                                        &cfg,
+                                        Some(&clip),
+                                    )
+                                } else {
+                                    backend.mine_clip_card(&term, &sentence, &mpv_state, &cfg, &clip)
+                                }
+                            }
+                            TrimSubmitAction::UpdateLast => {
+                                backend.update_last_card(&sentence, &mpv_state, &clip)
+                            }
                         }
                     })
                     .await;
@@ -580,6 +610,7 @@ impl TrimPopupView {
                     Err(err) => {
                         let _ = this.update(&mut cx, |this, cx| {
                             this.is_mining = false;
+                            this.active_action = None;
                             this.status_msg = Some(format!("Err: {err}"));
                             cx.notify();
                         });

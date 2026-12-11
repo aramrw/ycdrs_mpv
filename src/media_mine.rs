@@ -285,6 +285,41 @@ impl LookupBackend {
         Ok("Sent to Host".to_string())
     }
 
+    pub fn update_last_card(
+        &self,
+        sentence: &str,
+        mpv_state: &MpvState,
+        clip: &ClipExtractOptions,
+    ) -> anyhow::Result<String> {
+        let media = extract_media(mpv_state, clip);
+        let tags = build_mpv_tags(mpv_state, Some(clip.start_sec));
+        let sentence_opt = (!sentence.trim().is_empty()).then(|| sentence.to_string());
+        let audio_path = media
+            .audio
+            .as_deref()
+            .and_then(|p| p.to_str())
+            .map(ToOwned::to_owned);
+        let image_path = media
+            .image
+            .as_deref()
+            .and_then(|p| p.to_str())
+            .map(ToOwned::to_owned);
+
+        let (target, _id, term) =
+            self.0
+                .update_last_card(sentence_opt, audio_path, image_path, tags)?;
+        let base = if target == "draft" {
+            "Updated Draft"
+        } else {
+            "Updated Anki Card"
+        };
+        if term.trim().is_empty() {
+            Ok(base.to_string())
+        } else {
+            Ok(format!("{base}: {}", term.trim()))
+        }
+    }
+
     fn submit_entry_with_media(
         &self,
         entry: &TermDictionaryEntry,
@@ -760,6 +795,63 @@ mod tests {
         assert_eq!(drafts.len(), 1);
         assert_eq!(
             drafts[0].tags,
+            vec![
+                "mpv".to_string(),
+                "full_metal_alchemist_episode_1_05:23".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn update_last_card_sends_sentence_and_tags_over_ipc() {
+        let captured: Arc<Mutex<Vec<(Option<String>, Vec<String>)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let captured_srv = captured.clone();
+
+        let server = IpcServer::start(
+            "127.0.0.1:0",
+            Arc::new(move |req| match req {
+                IpcRequest::UpdateLastCard { sentence, tags, .. } => {
+                    captured_srv.lock().unwrap().push((sentence, tags));
+                    IpcResponse::CardUpdated {
+                        target: "draft".to_string(),
+                        id: 7,
+                        term: "paradero".to_string(),
+                    }
+                }
+                other => IpcResponse::Error {
+                    message: format!("unexpected request: {other:?}"),
+                },
+            }),
+        )
+        .expect("start mock IPC server");
+
+        let backend = LookupBackend::new(IpcClient::new(server.local_addr().to_string()));
+        let mpv_state = MpvState {
+            media_path: Some("/anime/Full Metal Alchemist Episode 1.mkv".to_string()),
+            ..Default::default()
+        };
+        let clip = ClipExtractOptions {
+            start_sec: 323.0,
+            end_sec: 326.0,
+            image_format: MediaImageFormat::StillJpeg,
+            anim_fps: 12,
+            media_width: 640,
+            anim_max_duration_ms: 0,
+            record_audio: false,
+            record_image: false,
+        };
+
+        let status = backend
+            .update_last_card("¿Se conoce ya su paradero?", &mpv_state, &clip)
+            .expect("update_last_card succeeds");
+        assert_eq!(status, "Updated Draft: paradero");
+
+        let updates = captured.lock().unwrap();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].0.as_deref(), Some("¿Se conoce ya su paradero?"));
+        assert_eq!(
+            updates[0].1,
             vec![
                 "mpv".to_string(),
                 "full_metal_alchemist_episode_1_05:23".to_string()

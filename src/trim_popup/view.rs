@@ -15,7 +15,7 @@ use gpui_kit::{
 use crate::config::MediaImageFormat;
 use crate::media_mine::format_ts_10ms;
 
-use super::TrimPopupView;
+use super::{TrimPopupView, TrimSubmitAction};
 
 fn nudge_button(
     id: &'static str,
@@ -402,14 +402,21 @@ pub(super) fn render_footer(
     theme: &Theme,
     cx: &mut Context<TrimPopupView>,
 ) -> AnyElement {
+    let updating_last = view.is_mining && view.active_action == Some(TrimSubmitAction::UpdateLast);
+    let mining_new = view.is_mining && view.active_action == Some(TrimSubmitAction::MineNew);
+
     h_flex()
         .items_center()
         .justify_between()
+        .gap_2()
         .pt_1()
         .border_t_1()
         .border_color(theme.border)
         .child(
             div()
+                .flex_1()
+                .min_w(px(0.0))
+                .truncate()
                 .text_xs()
                 .text_color(theme.muted_foreground)
                 .child(SharedString::from(
@@ -430,17 +437,32 @@ pub(super) fn render_footer(
                         })),
                 )
                 .child(
+                    Button::new("trim-update-last-btn")
+                        .small()
+                        .outline()
+                        .disabled(view.is_mining)
+                        .label(if updating_last {
+                            "Updating…"
+                        } else {
+                            "Update Last Card"
+                        })
+                        .tooltip("Attach trimmed audio, image, sentence & tags to the last added card")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.submit_now(TrimSubmitAction::UpdateLast, window, cx);
+                        })),
+                )
+                .child(
                     Button::new("trim-mine-btn")
                         .small()
                         .primary()
                         .disabled(view.is_mining)
-                        .label(if view.is_mining {
+                        .label(if mining_new {
                             "Mining…"
                         } else {
                             "Mine Card"
                         })
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.mine_now(window, cx);
+                            this.submit_now(TrimSubmitAction::MineNew, window, cx);
                         })),
                 ),
         )
