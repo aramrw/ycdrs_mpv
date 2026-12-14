@@ -1,10 +1,14 @@
+use std::time::Duration;
+
 use gpui_kit::{
-    AnyElement, Context, IntoElement, ParentElement, SharedString, Styled,
+    Anchor, AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement as _, Styled,
     assets::IconName,
     component::{
-        Disableable as _, Icon, Sizable, Theme,
+        ActiveTheme as _, Disableable as _, Icon, Sizable, Theme,
         button::{Button, ButtonVariants as _},
         h_flex,
+        hover_card::HoverCard,
         input::Input,
         slider::Slider,
         v_flex,
@@ -402,8 +406,64 @@ pub(super) fn render_footer(
     theme: &Theme,
     cx: &mut Context<TrimPopupView>,
 ) -> AnyElement {
-    let updating_last = view.is_mining && view.active_action == Some(TrimSubmitAction::UpdateLast);
+    let updating_last = view.is_mining
+        && matches!(
+            view.active_action,
+            Some(TrimSubmitAction::UpdateLastSavedNote | TrimSubmitAction::UpdateLastAnkiNote)
+        );
     let mining_new = view.is_mining && view.active_action == Some(TrimSubmitAction::MineNew);
+
+    let update_last_trigger = Button::new("trim-update-last-btn")
+        .small()
+        .outline()
+        .disabled(view.is_mining)
+        .label(if updating_last {
+            "Updating…"
+        } else {
+            "Update Last Saved Note"
+        })
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.submit_now(TrimSubmitAction::UpdateLastSavedNote, window, cx);
+        }));
+
+    let update_last_control: AnyElement = if view.is_mining {
+        update_last_trigger.into_any_element()
+    } else {
+        let popup_for_anki = cx.entity().clone();
+        HoverCard::new("trim-update-last-hover")
+            .anchor(Anchor::BottomCenter)
+            .open_delay(Duration::from_millis(120))
+            .close_delay(Duration::from_millis(240))
+            .p_1()
+            .trigger(update_last_trigger)
+            .content(move |_, _, cx| {
+                let item_fg = cx.theme().foreground;
+                let item_hover = cx.theme().accent;
+                let popup = popup_for_anki.clone();
+
+                h_flex()
+                    .id("trim-update-last-anki-btn")
+                    .w_full()
+                    .items_center()
+                    .gap_1p5()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .whitespace_nowrap()
+                    .text_xs()
+                    .text_color(item_fg)
+                    .hover(move |s| s.bg(item_hover))
+                    .child(Icon::new(IconName::BookOpen).xsmall())
+                    .child("Update Last Note in Anki")
+                    .on_click(move |_, window, cx| {
+                        popup.update(cx, |this, cx| {
+                            this.submit_now(TrimSubmitAction::UpdateLastAnkiNote, window, cx);
+                        });
+                    })
+            })
+            .into_any_element()
+    };
 
     h_flex()
         .items_center()
@@ -436,21 +496,7 @@ pub(super) fn render_footer(
                             this.stop_preview_and_close(window);
                         })),
                 )
-                .child(
-                    Button::new("trim-update-last-btn")
-                        .small()
-                        .outline()
-                        .disabled(view.is_mining)
-                        .label(if updating_last {
-                            "Updating…"
-                        } else {
-                            "Update Last Card"
-                        })
-                        .tooltip("Attach trimmed audio, image, sentence & tags to the last added card")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.submit_now(TrimSubmitAction::UpdateLast, window, cx);
-                        })),
-                )
+                .child(update_last_control)
                 .child(
                     Button::new("trim-mine-btn")
                         .small()

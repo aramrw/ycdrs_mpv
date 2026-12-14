@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use yomichan_gpui::LookupOutcome;
 use yomichan_gpui::drafts::payload_from_entry;
-use yomichan_ipc::{DraftNotePayload, IpcClient, IpcResponse};
+use yomichan_ipc::{DraftNotePayload, IpcClient, IpcResponse, UpdateLastCardTarget};
 use yomichan_rs::TermDictionaryEntry;
 
 use crate::config::{MediaImageFormat, MpvConfig};
@@ -290,6 +290,7 @@ impl LookupBackend {
         sentence: &str,
         mpv_state: &MpvState,
         clip: &ClipExtractOptions,
+        target: UpdateLastCardTarget,
     ) -> anyhow::Result<String> {
         let media = extract_media(mpv_state, clip);
         let tags = build_mpv_tags(mpv_state, Some(clip.start_sec));
@@ -305,13 +306,17 @@ impl LookupBackend {
             .and_then(|p| p.to_str())
             .map(ToOwned::to_owned);
 
-        let (target, _id, term) =
-            self.0
-                .update_last_card(sentence_opt, audio_path, image_path, tags)?;
-        let base = if target == "draft" {
-            "Updated Draft"
+        let (resolved_target, _id, term) = self.0.update_last_card_with_target(
+            sentence_opt,
+            audio_path,
+            image_path,
+            tags,
+            target,
+        )?;
+        let base = if resolved_target == "draft" {
+            "Updated Saved Note"
         } else {
-            "Updated Anki Card"
+            "Updated Anki Note"
         };
         if term.trim().is_empty() {
             Ok(base.to_string())
@@ -640,7 +645,9 @@ fn run_tool(program: &str, args: &[String]) -> bool {
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use yomichan_ipc::{DraftNotePayload, IpcClient, IpcRequest, IpcResponse, IpcServer};
+    use yomichan_ipc::{
+        DraftNotePayload, IpcClient, IpcRequest, IpcResponse, IpcServer, UpdateLastCardTarget,
+    };
 
     use super::{
         ClipExtractOptions, LookupBackend, build_mpv_tags, effective_anim_end, format_tag_time,
@@ -804,19 +811,33 @@ mod tests {
 
     #[test]
     fn update_last_card_sends_sentence_and_tags_over_ipc() {
-        let captured: Arc<Mutex<Vec<(Option<String>, Vec<String>)>>> =
+        let captured: Arc<Mutex<Vec<(Option<String>, Vec<String>, UpdateLastCardTarget)>>> =
             Arc::new(Mutex::new(Vec::new()));
         let captured_srv = captured.clone();
 
         let server = IpcServer::start(
             "127.0.0.1:0",
             Arc::new(move |req| match req {
-                IpcRequest::UpdateLastCard { sentence, tags, .. } => {
-                    captured_srv.lock().unwrap().push((sentence, tags));
-                    IpcResponse::CardUpdated {
-                        target: "draft".to_string(),
-                        id: 7,
-                        term: "paradero".to_string(),
+                IpcRequest::UpdateLastCard {
+                    sentence,
+                    tags,
+                    target,
+                    ..
+                } => {
+                    captured_srv.lock().unwrap().push((sentence, tags, target));
+                    match target {
+                        UpdateLastCardTarget::Anki => IpcResponse::CardUpdated {
+                            target: "anki".to_string(),
+                            id: 99,
+                            term: String::new(),
+                        },
+                        UpdateLastCardTarget::SavedNote | UpdateLastCardTarget::Auto => {
+                            IpcResponse::CardUpdated {
+                                target: "draft".to_string(),
+                                id: 7,
+                                term: "paradero".to_string(),
+                            }
+                        }
                     }
                 }
                 other => IpcResponse::Error {
@@ -843,12 +864,27 @@ mod tests {
         };
 
         let status = backend
-            .update_last_card("¿Se conoce ya su paradero?", &mpv_state, &clip)
-            .expect("update_last_card succeeds");
-        assert_eq!(status, "Updated Draft: paradero");
+            .update_last_card(
+                "¿Se conoce ya su paradero?",
+                &mpv_state,
+                &clip,
+                UpdateLastCardTarget::SavedNote,
+            )
+            .expect("update_last_card SavedNote succeeds");
+        assert_eq!(status, "Updated Saved Note: paradero");
+
+        let anki_status = backend
+            .update_last_card(
+                "¿Se conoce ya su paradero?",
+                &mpv_state,
+                &clip,
+                UpdateLastCardTarget::Anki,
+            )
+            .expect("update_last_card Anki succeeds");
+        assert_eq!(anki_status, "Updated Anki Note");
 
         let updates = captured.lock().unwrap();
-        assert_eq!(updates.len(), 1);
+        assert_eq!(updates.len(), 2);
         assert_eq!(updates[0].0.as_deref(), Some("¿Se conoce ya su paradero?"));
         assert_eq!(
             updates[0].1,
@@ -857,5 +893,7 @@ mod tests {
                 "full_metal_alchemist_episode_1_05:23".to_string()
             ]
         );
+        assert_eq!(updates[0].2, UpdateLastCardTarget::SavedNote);
+        assert_eq!(updates[1].2, UpdateLastCardTarget::Anki);
     }
 }

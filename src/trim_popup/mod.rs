@@ -17,6 +17,7 @@ use gpui_kit::{
     },
     div,
 };
+use yomichan_ipc::UpdateLastCardTarget;
 use yomichan_rs::TermDictionaryEntry;
 
 use crate::config::{MediaImageFormat, SharedMpvConfig};
@@ -47,7 +48,8 @@ pub type TrimDoneCallback = Rc<dyn Fn(Option<usize>, String, &mut App)>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TrimSubmitAction {
     MineNew,
-    UpdateLast,
+    UpdateLastSavedNote,
+    UpdateLastAnkiNote,
 }
 
 /// asbplayer-style clip trim & live preview popup with 10ms precision.
@@ -542,7 +544,8 @@ impl TrimPopupView {
         self.active_action = Some(action);
         self.status_msg = Some(match action {
             TrimSubmitAction::MineNew => "Encoding clip…".to_string(),
-            TrimSubmitAction::UpdateLast => "Updating last card…".to_string(),
+            TrimSubmitAction::UpdateLastSavedNote => "Updating last saved note…".to_string(),
+            TrimSubmitAction::UpdateLastAnkiNote => "Updating last Anki note…".to_string(),
         });
         cx.notify();
 
@@ -589,9 +592,18 @@ impl TrimPopupView {
                                     backend.mine_clip_card(&term, &sentence, &mpv_state, &cfg, &clip)
                                 }
                             }
-                            TrimSubmitAction::UpdateLast => {
-                                backend.update_last_card(&sentence, &mpv_state, &clip)
-                            }
+                            TrimSubmitAction::UpdateLastSavedNote => backend.update_last_card(
+                                &sentence,
+                                &mpv_state,
+                                &clip,
+                                UpdateLastCardTarget::SavedNote,
+                            ),
+                            TrimSubmitAction::UpdateLastAnkiNote => backend.update_last_card(
+                                &sentence,
+                                &mpv_state,
+                                &clip,
+                                UpdateLastCardTarget::Anki,
+                            ),
                         }
                     })
                     .await;
