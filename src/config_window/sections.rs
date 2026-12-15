@@ -839,3 +839,133 @@ pub(super) fn render_behavior_section(
         )
         .into_any_element()
 }
+
+pub(super) fn render_action_popup_section(
+    view: &ConfigWindowView,
+    cfg: &MpvConfig,
+    theme: &Theme,
+    cx: &mut Context<ConfigWindowView>,
+) -> AnyElement {
+    section_card("Extension Action Popups", theme)
+        .child(
+            h_flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("Primary Action Hotkey"),
+                )
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(theme.background)
+                                .border_1()
+                                .border_color(theme.border)
+                                .text_xs()
+                                .text_color(theme.foreground)
+                                .child(
+                                    if view.recording_keybind == Some(KeybindTarget::ActionPopup) {
+                                        SharedString::from("Press key…")
+                                    } else if cfg.action_popup_keybind.is_empty() {
+                                        SharedString::from("(none)")
+                                    } else {
+                                        SharedString::from(cfg.action_popup_keybind.clone())
+                                    },
+                                ),
+                        )
+                        .child(
+                            Button::new("cfg-record-action-key")
+                                .xsmall()
+                                .outline()
+                                .label(
+                                    if view.recording_keybind == Some(KeybindTarget::ActionPopup) {
+                                        "Cancel"
+                                    } else {
+                                        "Record Key"
+                                    },
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.recording_keybind = if this.recording_keybind
+                                        == Some(KeybindTarget::ActionPopup)
+                                    {
+                                        None
+                                    } else {
+                                        Some(KeybindTarget::ActionPopup)
+                                    };
+                                    window.focus(&this.focus_handle, cx);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("cfg-reset-action-key")
+                                .xsmall()
+                                .ghost()
+                                .label("Reset (t)")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.recording_keybind = None;
+                                    this.apply_update(cx, |c| {
+                                        c.action_popup_keybind = "t".to_string()
+                                    });
+                                })),
+                        ),
+                ),
+        )
+        .child(
+            h_flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("Pause video when opening action popup"),
+                )
+                .child(
+                    Switch::new("cfg-pause-on-action-popup")
+                        .checked(cfg.pause_on_action_popup)
+                        .small()
+                        .on_click(cx.listener(|this, next: &bool, _, cx| {
+                            this.apply_update(cx, |c| c.pause_on_action_popup = *next);
+                        })),
+                ),
+        )
+        .child(
+            v_flex()
+                .gap_0p5()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("Auto-pin action popups on open"),
+                        )
+                        .child(
+                            Switch::new("cfg-auto-pin-action-popup")
+                                .checked(cfg.auto_pin_action_popup)
+                                .small()
+                                .on_click(cx.listener(|this, next: &bool, _, cx| {
+                                    this.apply_update(cx, |c| c.auto_pin_action_popup = *next);
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("When off, action popups pin on hover just like the dictionary popup."),
+                ),
+        )
+        .into_any_element()
+}

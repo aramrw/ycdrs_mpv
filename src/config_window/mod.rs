@@ -12,14 +12,15 @@ use crate::config::{SharedMpvConfig, format_keybind};
 use crate::mpv_ipc::MpvClient;
 
 use sections::{
-    render_behavior_section, render_header, render_media_section, render_playback_section,
-    render_trim_section,
+    render_action_popup_section, render_behavior_section, render_header, render_media_section,
+    render_playback_section, render_trim_section,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum KeybindTarget {
     TrimPopup,
     RecordClip,
+    ActionPopup,
 }
 
 /// Overlay settings window (`mpv_config.json`) opened from the subtitle bar's gear button.
@@ -90,6 +91,7 @@ impl ConfigWindowView {
             self.apply_update(cx, |cfg| match target {
                 KeybindTarget::TrimPopup => cfg.trim_popup_keybind = spec,
                 KeybindTarget::RecordClip => cfg.record_clip_keybind = spec,
+                KeybindTarget::ActionPopup => cfg.action_popup_keybind = spec,
             });
         }
     }
@@ -121,6 +123,7 @@ impl Render for ConfigWindowView {
                     .overflow_y_scrollbar()
                     .gap_2()
                     .child(render_trim_section(self, &cfg, &theme, cx))
+                    .child(render_action_popup_section(self, &cfg, &theme, cx))
                     .child(render_media_section(&cfg, &theme, cx))
                     .child(render_playback_section(&cfg, &theme, cx))
                     .child(render_behavior_section(&cfg, &theme, cx)),

@@ -15,7 +15,7 @@ use gpui_kit::{
     px, transparent_black,
 };
 use yomichan_gpui::{char_range_at, popup_bounds_for_anchor, snap_byte_offset_to_word_start};
-use yomichan_ipc::PopupAnchor;
+use yomichan_ipc::{PopupAnchor, SLOT_SENTENCE_TOOLBAR, UiActionContext, UiActionDescriptor};
 
 use crate::config::{SharedMpvConfig, TrimPopupMode, matches_keybind};
 use crate::config_window::ConfigWindowView;
@@ -114,6 +114,8 @@ pub struct MpvOverlayView {
     pending_seek: Option<PendingSeek>,
     pub(super) recording_start_sec: Option<f64>,
     recording_tick_task: Option<Task<()>>,
+    pub(super) ui_actions: Vec<UiActionDescriptor>,
+    ui_actions_poll_task: Option<Task<()>>,
 }
 
 impl MpvOverlayView {
@@ -136,6 +138,7 @@ impl MpvOverlayView {
         cx.observe_window_activation(window, move |this, window, cx| {
             if window.is_window_active() {
                 this.config.reload_from_disk();
+                this.refresh_ui_actions(cx);
                 if window.focused(cx).is_none() {
                     window.focus(&this.focus_handle, cx);
                 }
@@ -181,9 +184,110 @@ impl MpvOverlayView {
             pending_seek: None,
             recording_start_sec: None,
             recording_tick_task: None,
+            ui_actions: Vec::new(),
+            ui_actions_poll_task: None,
         };
         view.maybe_reload_cues(cx);
+        view.refresh_ui_actions(cx);
+        view.start_ui_actions_poll(cx);
         view
+    }
+
+    fn start_ui_actions_poll(&mut self, cx: &mut Context<Self>) {
+        self.ui_actions_poll_task =
+            Some(cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let mut cx = cx.clone();
+                async move {
+                    loop {
+                        cx.background_executor()
+                            .timer(Duration::from_secs(3))
+                            .await;
+                        let alive = this
+                            .update(&mut cx, |this, cx| {
+                                this.refresh_ui_actions(cx);
+                            })
+                            .is_ok();
+                        if !alive {
+                            break;
+                        }
+                    }
+                }
+            }));
+    }
+
+    fn refresh_ui_actions(&mut self, cx: &mut Context<Self>) {
+        let client = self.backend.client().clone();
+        cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let mut cx = cx.clone();
+            async move {
+                let actions = cx
+                    .background_executor()
+                    .spawn(async move {
+                        client
+                            .list_ui_actions(Some(SLOT_SENTENCE_TOOLBAR))
+                            .unwrap_or_default()
+                    })
+                    .await;
+                let _ = this.update(&mut cx, |this, cx| {
+                    if this.ui_actions != actions {
+                        this.ui_actions = actions;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn trigger_ui_action(
+        &mut self,
+        action_id: String,
+        anchor: Option<PopupAnchor>,
+        cx: &mut Context<Self>,
+    ) {
+        let text = {
+            let sub = self.mpv_state.sub_text.trim();
+            if !sub.is_empty() {
+                sub.to_string()
+            } else {
+                self.last_hovered_term.clone()
+            }
+        };
+        let target = (!self.last_hovered_term.is_empty()).then(|| self.last_hovered_term.clone());
+        let anchor = anchor.or(self.last_anchor).or_else(|| {
+            self.last_bar_bounds.map(|wb| PopupAnchor {
+                x: f32::from(wb.origin.x + wb.size.width * 0.5),
+                top_y: f32::from(wb.origin.y),
+                bottom_y: f32::from(wb.origin.y + wb.size.height),
+            })
+        });
+
+        let cfg = self.config.get();
+        if cfg.pause_on_action_popup && !self.mpv_state.paused {
+            self.mpv_client.send(MpvCommand::SetPause(true));
+            self.mpv_state.paused = true;
+            self.paused_by_us = true;
+        }
+        self.host_popup_shown = true;
+
+        let client = self.backend.client().clone();
+        let ctx = UiActionContext {
+            action_id,
+            slot: SLOT_SENTENCE_TOOLBAR.to_string(),
+            text,
+            target,
+            source_lang: None,
+            profile: None,
+            definition_hint: None,
+            anchor,
+            auto_pin: cfg.auto_pin_action_popup,
+        };
+        cx.background_executor()
+            .spawn(async move {
+                let _ = client.invoke_ui_action(ctx);
+            })
+            .detach();
+        cx.notify();
     }
 
     fn maybe_reload_cues(&mut self, cx: &mut Context<Self>) {
@@ -1074,6 +1178,11 @@ impl Render for MpvOverlayView {
                     && matches_keybind(ev, &cfg.trim_popup_keybind)
                 {
                     this.open_trim_popup(None, cx);
+                } else if matches_keybind(ev, &cfg.action_popup_keybind)
+                    && !this.ui_actions.is_empty()
+                {
+                    let action_id = this.ui_actions[0].id.clone();
+                    this.trigger_ui_action(action_id, None, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &DismissPopup, _, cx| {

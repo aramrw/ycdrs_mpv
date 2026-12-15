@@ -1,6 +1,6 @@
 use gpui_kit::{
-    AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled,
+    AnyElement, ClickEvent, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled,
     assets::IconName,
     base::Disableable as _,
     component::{
@@ -10,7 +10,8 @@ use gpui_kit::{
     },
     div, px, rgba,
 };
-use yomichan_gpui::HoverText;
+use yomichan_gpui::{HoverText, resolve_icon_name};
+use yomichan_ipc::PopupAnchor;
 
 use crate::config::MpvConfig;
 use crate::media_mine::format_ts_10ms;
@@ -286,8 +287,44 @@ pub(super) fn render_controls_slot(
             }))
     };
 
+    pill = pill.child(rec_btn);
+
+    for (idx, action) in view.ui_actions.iter().enumerate() {
+        let icon = resolve_icon_name(action.icon.as_deref()).unwrap_or(IconName::Sparkles);
+        let mut btn = Button::new(("mpv-slot-action", idx)).xsmall().outline();
+        if action.icon.is_some() || action.label.is_none() {
+            btn = btn.icon(Icon::new(icon));
+        }
+        if let Some(label) = action.label.as_deref().filter(|s| !s.is_empty()) {
+            btn = btn.label(label.to_string());
+        }
+        let base_tip = action
+            .tooltip
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(action.id.as_str());
+        let tip = if idx == 0 && !cfg.action_popup_keybind.is_empty() {
+            format!("{base_tip} ({})", cfg.action_popup_keybind)
+        } else {
+            base_tip.to_string()
+        };
+        let action_id = action.id.clone();
+        pill = pill.child(btn.tooltip(tip).on_click(cx.listener(
+            move |this, ev: &ClickEvent, window, cx| {
+                let wb = window.window_bounds().get_bounds();
+                let pos = ev.position();
+                let anchor = PopupAnchor {
+                    x: f32::from(wb.origin.x + pos.x),
+                    top_y: f32::from(wb.origin.y),
+                    bottom_y: f32::from(wb.origin.y + wb.size.height),
+                };
+                this.trigger_ui_action(action_id.clone(), Some(anchor), cx);
+                window.focus(&this.focus_handle, cx);
+            },
+        )));
+    }
+
     pill = pill
-        .child(rec_btn)
         .child(
             Button::new("open-trim-btn")
                 .xsmall()

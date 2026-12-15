@@ -46,6 +46,9 @@ fn default_keybind() -> String {
 fn default_record_keybind() -> String {
     "r".to_string()
 }
+fn default_action_keybind() -> String {
+    "t".to_string()
+}
 fn default_fps() -> u32 {
     12
 }
@@ -77,6 +80,12 @@ pub struct MpvConfig {
     pub trim_popup_keybind: String,
     #[serde(default = "default_record_keybind")]
     pub record_clip_keybind: String,
+    #[serde(default = "default_action_keybind")]
+    pub action_popup_keybind: String,
+    #[serde(default = "default_true")]
+    pub pause_on_action_popup: bool,
+    #[serde(default)]
+    pub auto_pin_action_popup: bool,
     pub image_format: MediaImageFormat,
     #[serde(default = "default_fps")]
     pub anim_fps: u32,
@@ -114,6 +123,9 @@ impl Default for MpvConfig {
             trim_popup_mode: TrimPopupMode::Always,
             trim_popup_keybind: default_keybind(),
             record_clip_keybind: default_record_keybind(),
+            action_popup_keybind: default_action_keybind(),
+            pause_on_action_popup: true,
+            auto_pin_action_popup: false,
             image_format: MediaImageFormat::StillJpeg,
             anim_fps: default_fps(),
             media_width: default_width(),
@@ -401,5 +413,14 @@ mod tests {
             Some("shift-cmd-t".to_string())
         );
         assert_eq!(format_keybind_parts(false, false, false, true, "shift"), None);
+    }
+
+    #[test]
+    fn legacy_config_defaults_action_popup_fields() {
+        let legacy_json = r#"{"auto_hover":false,"auto_pause":true}"#;
+        let cfg: MpvConfig = serde_json::from_str(legacy_json).expect("parse legacy mpv config");
+        assert_eq!(cfg.action_popup_keybind, "t");
+        assert!(cfg.pause_on_action_popup);
+        assert!(!cfg.auto_pin_action_popup);
     }
 }
