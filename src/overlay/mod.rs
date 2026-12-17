@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, AsyncApp, Bounds, ClipboardItem, Context, FocusHandle,
-    InteractiveElement, IntoElement, KeyDownEvent, ModifiersChangedEvent, MouseButton,
+    InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, ModifiersChangedEvent, MouseButton,
     MouseMoveEvent, ParentElement, PathPromptOptions, Pixels, Point, Render, Styled, Task,
     WeakEntity, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
     component::v_flex,
@@ -17,7 +17,7 @@ use gpui_kit::{
 use yomichan_gpui::{char_range_at, popup_bounds_for_anchor, snap_byte_offset_to_word_start};
 use yomichan_ipc::{PopupAnchor, SLOT_SENTENCE_TOOLBAR, UiActionContext, UiActionDescriptor};
 
-use crate::config::{SharedMpvConfig, TrimPopupMode, matches_keybind};
+use crate::config::{SharedMpvConfig, TrimPopupMode, key_up_matches_keybind, matches_keybind};
 use crate::config_window::ConfigWindowView;
 use crate::media_mine::{ClipExtractOptions, LookupBackend};
 use crate::mpv_ipc::{MpvClient, MpvCommand, MpvEvent, MpvState, SubtitleTrackInfo};
@@ -91,6 +91,8 @@ pub struct MpvOverlayView {
     on_window_deactivated: Option<Rc<dyn Fn(&mut App)>>,
     focus_handle: FocusHandle,
     host_popup_shown: bool,
+    hover_popup_active: bool,
+    action_key_held: bool,
     last_anchor: Option<PopupAnchor>,
     last_bar_bounds: Option<Bounds<Pixels>>,
     trim_popup: Option<AnyWindowHandle>,
@@ -143,8 +145,11 @@ impl MpvOverlayView {
                     window.focus(&this.focus_handle, cx);
                 }
                 cx.notify();
-            } else if let Some(cb) = &on_deact_obs {
-                cb(cx);
+            } else {
+                this.action_key_held = false;
+                if let Some(cb) = &on_deact_obs {
+                    cb(cx);
+                }
             }
         })
         .detach();
@@ -161,6 +166,8 @@ impl MpvOverlayView {
             on_window_deactivated,
             focus_handle,
             host_popup_shown: false,
+            hover_popup_active: false,
+            action_key_held: false,
             last_anchor: None,
             last_bar_bounds: None,
             trim_popup: None,
@@ -342,6 +349,8 @@ impl MpvOverlayView {
             MpvEvent::Disconnected => {
                 self.hover_task.take();
                 self.shift_watch_task.take();
+                self.action_key_held = false;
+                self.hover_popup_active = false;
                 self.last_hovered_char_start = None;
                 self.highlight_range = None;
                 self.is_selecting = false;
@@ -374,6 +383,8 @@ impl MpvOverlayView {
             MpvEvent::SubText(_) => {
                 self.hover_task.take();
                 self.shift_watch_task.take();
+                self.action_key_held = false;
+                self.hover_popup_active = false;
                 self.last_hovered_char_start = None;
                 self.highlight_range = None;
                 self.is_selecting = false;
@@ -444,7 +455,8 @@ impl MpvOverlayView {
         if !cfg.auto_hover && !shift_down {
             self.hover_task.take();
             self.last_hovered_char_start = None;
-            if self.host_popup_shown {
+            if self.hover_popup_active && !self.action_key_held {
+                self.hover_popup_active = false;
                 self.hide_unpinned_popups(cx);
             }
             return;
@@ -514,7 +526,10 @@ impl MpvOverlayView {
         } else if !self.config.get().auto_hover {
             self.hover_task.take();
             self.last_hovered_char_start = None;
-            self.hide_unpinned_popups(cx);
+            self.hover_popup_active = false;
+            if !self.action_key_held {
+                self.hide_unpinned_popups(cx);
+            }
         }
     }
 
@@ -620,6 +635,7 @@ impl MpvOverlayView {
                         }
                     };
                     this.host_popup_shown = true;
+                    this.hover_popup_active = true;
                     cx.notify();
                 });
             }
@@ -631,6 +647,8 @@ impl MpvOverlayView {
             return;
         }
         self.host_popup_shown = false;
+        self.hover_popup_active = false;
+        self.action_key_held = false;
         let client = self.backend.client().clone();
         cx.background_executor()
             .spawn(async move {
@@ -677,6 +695,8 @@ impl MpvOverlayView {
     fn dismiss_popup(&mut self, cx: &mut Context<Self>) {
         self.hover_task.take();
         self.shift_watch_task.take();
+        self.action_key_held = false;
+        self.hover_popup_active = false;
         self.last_hover_byte = None;
         self.last_hover_pos = None;
         let mut changed = false;
@@ -1181,8 +1201,20 @@ impl Render for MpvOverlayView {
                 } else if matches_keybind(ev, &cfg.action_popup_keybind)
                     && !this.ui_actions.is_empty()
                 {
+                    if ev.is_held || this.action_key_held {
+                        return;
+                    }
+                    this.action_key_held = true;
                     let action_id = this.ui_actions[0].id.clone();
                     this.trigger_ui_action(action_id, None, cx);
+                }
+            }))
+            .on_key_up(cx.listener(|this, ev: &KeyUpEvent, _, cx| {
+                if this.action_key_held
+                    && key_up_matches_keybind(ev, &this.config.get().action_popup_keybind)
+                {
+                    this.action_key_held = false;
+                    this.hide_unpinned_popups(cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &DismissPopup, _, cx| {

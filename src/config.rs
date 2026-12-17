@@ -3,7 +3,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use gpui_kit::KeyDownEvent;
+use gpui_kit::{KeyDownEvent, KeyUpEvent};
 use serde::{Deserialize, Serialize};
 use yomichan_gpui::default_ui_settings_path;
 
@@ -335,11 +335,55 @@ pub fn format_keybind_parts(
     Some(parts.join("-"))
 }
 
+/// Returns `true` if releasing a key matches the base key (or a required modifier)
+/// of a keybind spec like `"t"` or `"cmd-shift-t"`.
+pub fn key_up_matches_keybind(ev: &KeyUpEvent, spec: &str) -> bool {
+    key_up_matches_keybind_parts(&ev.keystroke.key, spec)
+}
+
+pub fn key_up_matches_keybind_parts(key: &str, spec: &str) -> bool {
+    let spec = spec.trim();
+    if spec.is_empty() {
+        return false;
+    }
+    let parts: Vec<&str> = spec
+        .split('-')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let Some(base_key) = parts.last().map(|s| s.to_ascii_lowercase()) else {
+        return false;
+    };
+    let released = key.trim().to_ascii_lowercase();
+    if released.is_empty() {
+        return false;
+    }
+    if released == base_key {
+        return true;
+    }
+    for mod_part in &parts[..parts.len().saturating_sub(1)] {
+        let lower = mod_part.to_ascii_lowercase();
+        let matched = match lower.as_str() {
+            "cmd" | "super" | "meta" | "platform" => {
+                matches!(released.as_str(), "platform" | "meta" | "super" | "cmd")
+            }
+            "ctrl" | "control" => matches!(released.as_str(), "control" | "ctrl"),
+            "alt" | "option" | "opt" => matches!(released.as_str(), "alt" | "option"),
+            "shift" => released == "shift",
+            _ => false,
+        };
+        if matched {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         MediaImageFormat, MpvConfig, SharedMpvConfig, TrimPopupMode, format_keybind_parts,
-        matches_keybind_parts,
+        key_up_matches_keybind_parts, matches_keybind_parts,
     };
 
     #[test]
@@ -413,6 +457,17 @@ mod tests {
             Some("shift-cmd-t".to_string())
         );
         assert_eq!(format_keybind_parts(false, false, false, true, "shift"), None);
+    }
+
+    #[test]
+    fn key_up_matches_base_or_modifier() {
+        assert!(key_up_matches_keybind_parts("t", "t"));
+        assert!(key_up_matches_keybind_parts("T", "t"));
+        assert!(!key_up_matches_keybind_parts("x", "t"));
+        assert!(key_up_matches_keybind_parts("t", "cmd-shift-t"));
+        assert!(key_up_matches_keybind_parts("shift", "cmd-shift-t"));
+        assert!(key_up_matches_keybind_parts("platform", "cmd-shift-t"));
+        assert!(!key_up_matches_keybind_parts("t", ""));
     }
 
     #[test]
