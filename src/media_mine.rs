@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use yomichan_gpui::LookupOutcome;
 use yomichan_gpui::drafts::payload_from_entry;
-use yomichan_ipc::{DraftNotePayload, IpcClient, IpcResponse, UpdateLastCardTarget};
+use yomichan_ipc::{CardUpdated, DraftNotePayload, IpcClient, IpcResponse, UpdateLastCardTarget};
 use yomichan_rs::TermDictionaryEntry;
 
 use crate::config::{MediaImageFormat, MpvConfig};
@@ -204,9 +204,8 @@ impl LookupBackend {
                 query,
                 matched_text,
                 matched_byte_len,
-                entries_json,
+                entries,
             } => {
-                let entries = yomichan_ipc::decode_entries(&entries_json);
                 let parsed_doms = (!entries.is_empty())
                     .then(|| yomichan_gpui::service::parse_outcome_doms(&entries));
                 Ok(LookupOutcome {
@@ -306,7 +305,11 @@ impl LookupBackend {
             .and_then(|p| p.to_str())
             .map(ToOwned::to_owned);
 
-        let (resolved_target, _id, term) = self.0.update_last_card_with_target(
+        let CardUpdated {
+            target: resolved_target,
+            id: _id,
+            term,
+        } = self.0.update_last_card_with_target(
             sentence_opt,
             audio_path,
             image_path,
@@ -763,7 +766,7 @@ mod tests {
                     query: text,
                     matched_text: String::new(),
                     matched_byte_len: 0,
-                    entries_json: Vec::new(),
+                    entries: Vec::new(),
                 },
                 IpcRequest::QueueAnkiDraft { draft } => {
                     captured_srv.lock().unwrap().push(draft);

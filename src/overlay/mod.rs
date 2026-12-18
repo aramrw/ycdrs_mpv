@@ -602,7 +602,7 @@ impl MpvOverlayView {
                             )
                         };
                         match rpc {
-                            Ok(res) => res,
+                            Ok(m) => (m.start_byte, m.matched_text, m.matched_byte_len),
                             Err(_) => {
                                 let tok = hovered_token_at(&sentence_bg, snapped_start);
                                 if !tok.is_empty() {
