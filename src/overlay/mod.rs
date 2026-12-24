@@ -954,7 +954,7 @@ impl MpvOverlayView {
                 bottom_y: f32::from(b.origin.y + b.size.height),
             })
         });
-        let bounds = popup_bounds_for_anchor(anchor, 600.0, 440.0, cx);
+        let bounds = popup_bounds_for_anchor(anchor, 600.0, 468.0, cx);
 
         let opts = WindowOptions {
             kind: WindowKind::PopUp,

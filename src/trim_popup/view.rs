@@ -99,42 +99,21 @@ pub(super) fn render_header(
 }
 
 pub(super) fn render_term_section(view: &TrimPopupView, theme: &Theme) -> AnyElement {
-    if view.request.entry.is_some() {
-        h_flex()
-            .items_center()
-            .gap_2()
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child("Term"),
-            )
-            .child(
-                div()
-                    .px_2()
-                    .py_0p5()
-                    .rounded_md()
-                    .bg(theme.secondary)
-                    .border_1()
-                    .border_color(theme.border)
-                    .text_sm()
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .text_color(theme.foreground)
-                    .child(SharedString::from(view.request.initial_term.clone())),
-            )
-            .into_any_element()
+    let label = if view.request.entry.is_some() {
+        "Term"
     } else {
-        v_flex()
-            .gap_1()
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child("Word (optional — leave blank for sentence-only draft)"),
-            )
-            .child(Input::new(&view.term_input))
-            .into_any_element()
-    }
+        "Word (optional — leave blank for sentence-only draft)"
+    };
+    v_flex()
+        .gap_1()
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(label),
+        )
+        .child(view.term_search.clone())
+        .into_any_element()
 }
 
 pub(super) fn render_sentence_section(
@@ -412,6 +391,8 @@ pub(super) fn render_footer(
             Some(TrimSubmitAction::UpdateLastSavedNote | TrimSubmitAction::UpdateLastAnkiNote)
         );
     let mining_new = view.is_mining && view.active_action == Some(TrimSubmitAction::MineNew);
+    let overwriting =
+        view.is_mining && view.active_action == Some(TrimSubmitAction::OverwriteAnkiNote);
 
     let update_last_trigger = Button::new("trim-update-last-btn")
         .small()
@@ -465,6 +446,74 @@ pub(super) fn render_footer(
             .into_any_element()
     };
 
+    let primary_control: AnyElement = if let Some(target) = view.overwrite_target.as_ref() {
+        let overwrite_btn = Button::new("trim-overwrite-btn")
+            .small()
+            .primary()
+            .disabled(view.is_mining)
+            .label(if overwriting {
+                "Overwriting…".to_string()
+            } else {
+                format!("Overwrite {} in Anki", target.term)
+            })
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.submit_now(TrimSubmitAction::OverwriteAnkiNote, window, cx);
+            }));
+
+        if view.is_mining {
+            overwrite_btn.into_any_element()
+        } else {
+            let popup_for_mine = cx.entity().clone();
+            HoverCard::new("trim-overwrite-hover")
+                .anchor(Anchor::BottomCenter)
+                .open_delay(Duration::from_millis(120))
+                .close_delay(Duration::from_millis(240))
+                .p_1()
+                .trigger(overwrite_btn)
+                .content(move |_, _, cx| {
+                    let item_fg = cx.theme().foreground;
+                    let item_hover = cx.theme().accent;
+                    let popup = popup_for_mine.clone();
+
+                    h_flex()
+                        .id("trim-overwrite-mine-fallback-btn")
+                        .w_full()
+                        .items_center()
+                        .gap_1p5()
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .whitespace_nowrap()
+                        .text_xs()
+                        .text_color(item_fg)
+                        .hover(move |s| s.bg(item_hover))
+                        .child(Icon::new(IconName::Bookmark).xsmall())
+                        .child("Mine Card")
+                        .on_click(move |_, window, cx| {
+                            popup.update(cx, |this, cx| {
+                                this.submit_now(TrimSubmitAction::MineNew, window, cx);
+                            });
+                        })
+                })
+                .into_any_element()
+        }
+    } else {
+        Button::new("trim-mine-btn")
+            .small()
+            .primary()
+            .disabled(view.is_mining)
+            .label(if mining_new {
+                "Mining…"
+            } else {
+                "Mine Card"
+            })
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.submit_now(TrimSubmitAction::MineNew, window, cx);
+            }))
+            .into_any_element()
+    };
+
     h_flex()
         .items_center()
         .justify_between()
@@ -497,20 +546,7 @@ pub(super) fn render_footer(
                         })),
                 )
                 .child(update_last_control)
-                .child(
-                    Button::new("trim-mine-btn")
-                        .small()
-                        .primary()
-                        .disabled(view.is_mining)
-                        .label(if mining_new {
-                            "Mining…"
-                        } else {
-                            "Mine Card"
-                        })
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.submit_now(TrimSubmitAction::MineNew, window, cx);
-                        })),
-                ),
+                .child(primary_control),
         )
         .into_any_element()
 }

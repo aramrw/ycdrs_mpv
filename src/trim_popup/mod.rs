@@ -17,6 +17,9 @@ use gpui_kit::{
     },
     div,
 };
+use yomichan_gpui::{
+    AnkiNoteMatch, AnkiTermSearchEvent, AnkiTermSearchInput, ipc_anki_search_fn,
+};
 use yomichan_ipc::UpdateLastCardTarget;
 use yomichan_rs::TermDictionaryEntry;
 
@@ -48,6 +51,7 @@ pub type TrimDoneCallback = Rc<dyn Fn(Option<usize>, String, &mut App)>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TrimSubmitAction {
     MineNew,
+    OverwriteAnkiNote,
     UpdateLastSavedNote,
     UpdateLastAnkiNote,
 }
@@ -59,7 +63,8 @@ pub struct TrimPopupView {
     shared_mpv_state: Rc<RefCell<MpvState>>,
     config: SharedMpvConfig,
     request: TrimPopupRequest,
-    term_input: Entity<InputState>,
+    term_search: Entity<AnkiTermSearchInput>,
+    overwrite_target: Option<AnkiNoteMatch>,
     sentence_input: Entity<InputState>,
     slider_state: Entity<SliderState>,
     window_origin: f64,
@@ -85,6 +90,7 @@ pub struct TrimPopupView {
     status_msg: Option<String>,
     on_done: Option<TrimDoneCallback>,
     focus_handle: FocusHandle,
+    _term_sub: Subscription,
     _slider_sub: Subscription,
     _sentence_sub: Subscription,
 }
@@ -208,10 +214,22 @@ impl TrimPopupView {
         let term_val = request.initial_term.clone();
         let sentence_val = request.initial_sentence.clone();
 
-        let term_input = cx.new(|cx| {
-            let mut st = InputState::new(window, cx).placeholder("Target word (optional)…");
-            st.set_value(term_val, window, cx);
-            st
+        let search_fn = ipc_anki_search_fn(backend.client().clone());
+        let term_search = cx.new(|cx| {
+            AnkiTermSearchInput::new(
+                "trim-term",
+                term_val,
+                "Target word (optional)…",
+                search_fn,
+                window,
+                cx,
+            )
+        });
+        let _term_sub = cx.subscribe(&term_search, |this, _, ev: &AnkiTermSearchEvent, cx| {
+            if let AnkiTermSearchEvent::TargetChanged(target) = ev {
+                this.overwrite_target = target.clone();
+                cx.notify();
+            }
         });
         let sentence_input = cx.new(|cx| {
             let mut st = InputState::new(window, cx).placeholder("Sentence context…");
@@ -273,7 +291,8 @@ impl TrimPopupView {
             shared_mpv_state,
             config,
             request,
-            term_input,
+            term_search,
+            overwrite_target: None,
             sentence_input,
             slider_state,
             window_origin,
@@ -299,6 +318,7 @@ impl TrimPopupView {
             status_msg: None,
             on_done,
             focus_handle,
+            _term_sub,
             _slider_sub,
             _sentence_sub,
         };
@@ -544,6 +564,7 @@ impl TrimPopupView {
         self.active_action = Some(action);
         self.status_msg = Some(match action {
             TrimSubmitAction::MineNew => "Encoding clip…".to_string(),
+            TrimSubmitAction::OverwriteAnkiNote => "Overwriting Anki note…".to_string(),
             TrimSubmitAction::UpdateLastSavedNote => "Updating last saved note…".to_string(),
             TrimSubmitAction::UpdateLastAnkiNote => "Updating last Anki note…".to_string(),
         });
@@ -562,7 +583,8 @@ impl TrimPopupView {
         };
 
         let sentence = self.sentence_input.read(cx).value().to_string();
-        let term = self.term_input.read(cx).value().to_string();
+        let term = self.term_search.read(cx).value(cx);
+        let overwrite_note_id = self.overwrite_target.as_ref().map(|t| t.note_id);
         let backend = self.backend.clone();
         let mpv_state = self.request.mpv_state.clone();
         let entry_idx = self.request.entry_idx;
@@ -591,6 +613,19 @@ impl TrimPopupView {
                                 } else {
                                     backend.mine_clip_card(&term, &sentence, &mpv_state, &cfg, &clip)
                                 }
+                            }
+                            TrimSubmitAction::OverwriteAnkiNote => {
+                                let Some(note_id) = overwrite_note_id else {
+                                    anyhow::bail!("No Anki note selected to overwrite.");
+                                };
+                                backend.overwrite_anki_note(
+                                    note_id,
+                                    entry.as_ref(),
+                                    &term,
+                                    &sentence,
+                                    &mpv_state,
+                                    &clip,
+                                )
                             }
                             TrimSubmitAction::UpdateLastSavedNote => backend.update_last_card(
                                 &sentence,

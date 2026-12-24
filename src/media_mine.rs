@@ -246,6 +246,56 @@ impl LookupBackend {
         self.submit_entry_with_media(entry, sentence, &media, tags)
     }
 
+    fn build_clip_payload(
+        &self,
+        entry: Option<&TermDictionaryEntry>,
+        term: &str,
+        sentence: &str,
+        media: &ExtractedMedia,
+        tags: Vec<String>,
+    ) -> DraftNotePayload {
+        let trimmed_term = term.trim();
+        let sentence_opt = (!sentence.trim().is_empty()).then_some(sentence);
+        let audio_str = media.audio.as_deref().and_then(|p| p.to_str());
+        let image_str = media.image.as_deref().and_then(|p| p.to_str());
+
+        let append_tags = |payload: &mut DraftNotePayload, tags: Vec<String>| {
+            for tag in tags {
+                if !payload.tags.contains(&tag) {
+                    payload.tags.push(tag);
+                }
+            }
+        };
+
+        if let Some(entry) = entry {
+            let mut payload = payload_from_entry(entry, sentence_opt, audio_str, image_str);
+            append_tags(&mut payload, tags);
+            return payload;
+        }
+
+        if !trimmed_term.is_empty() {
+            if let Ok(outcome) = self.lookup_query(trimmed_term) {
+                if let Some(entry) = outcome.entries.into_iter().next() {
+                    let mut payload = payload_from_entry(&entry, sentence_opt, audio_str, image_str);
+                    append_tags(&mut payload, tags);
+                    return payload;
+                }
+            }
+        }
+
+        DraftNotePayload {
+            term: trimmed_term.to_string(),
+            reading: String::new(),
+            definition: String::new(),
+            sentence: sentence_opt.map(ToOwned::to_owned),
+            audio_path: audio_str.map(ToOwned::to_owned),
+            image_path: image_str.map(ToOwned::to_owned),
+            tags,
+            serialized_entry_json: None,
+            profile: None,
+        }
+    }
+
     pub fn mine_clip_card(
         &self,
         term: &str,
@@ -256,32 +306,30 @@ impl LookupBackend {
     ) -> anyhow::Result<String> {
         let _ = config;
         let tags = build_mpv_tags(mpv_state, Some(clip.start_sec));
-        let trimmed_term = term.trim();
-        if !trimmed_term.is_empty() {
-            if let Ok(outcome) = self.lookup_query(trimmed_term) {
-                if let Some(entry) = outcome.entries.into_iter().next() {
-                    let media = extract_media(mpv_state, clip);
-                    let sentence_opt = (!sentence.trim().is_empty()).then_some(sentence);
-                    return self.submit_entry_with_media(&entry, sentence_opt, &media, tags);
-                }
-            }
-        }
-
         let media = extract_media(mpv_state, clip);
-        let payload = DraftNotePayload {
-            term: trimmed_term.to_string(),
-            reading: String::new(),
-            definition: String::new(),
-            sentence: (!sentence.trim().is_empty()).then(|| sentence.to_string()),
-            audio_path: media.audio.as_deref().and_then(|p| p.to_str()).map(ToOwned::to_owned),
-            image_path: media.image.as_deref().and_then(|p| p.to_str()).map(ToOwned::to_owned),
-            tags,
-            serialized_entry_json: None,
-            profile: None,
-        };
-
+        let payload = self.build_clip_payload(None, term, sentence, &media, tags);
         self.0.queue_anki_draft(payload)?;
         Ok("Sent to Host".to_string())
+    }
+
+    pub fn overwrite_anki_note(
+        &self,
+        note_id: i64,
+        entry: Option<&TermDictionaryEntry>,
+        term: &str,
+        sentence: &str,
+        mpv_state: &MpvState,
+        clip: &ClipExtractOptions,
+    ) -> anyhow::Result<String> {
+        let tags = build_mpv_tags(mpv_state, Some(clip.start_sec));
+        let media = extract_media(mpv_state, clip);
+        let payload = self.build_clip_payload(entry, term, sentence, &media, tags);
+        let CardUpdated { term, .. } = self.0.overwrite_anki_note(note_id, payload)?;
+        if term.trim().is_empty() {
+            Ok(format!("Overwrote Anki Note ({note_id})"))
+        } else {
+            Ok(format!("Overwrote {} in Anki", term.trim()))
+        }
     }
 
     pub fn update_last_card(
@@ -898,5 +946,69 @@ mod tests {
         );
         assert_eq!(updates[0].2, UpdateLastCardTarget::SavedNote);
         assert_eq!(updates[1].2, UpdateLastCardTarget::Anki);
+    }
+
+    #[test]
+    fn overwrite_anki_note_sends_note_id_and_payload_over_ipc() {
+        let captured: Arc<Mutex<Vec<(i64, DraftNotePayload)>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_srv = captured.clone();
+
+        let server = IpcServer::start(
+            "127.0.0.1:0",
+            Arc::new(move |req| match req {
+                IpcRequest::Lookup { text, .. } => IpcResponse::LookupResult {
+                    query: text,
+                    matched_text: String::new(),
+                    matched_byte_len: 0,
+                    entries: Vec::new(),
+                },
+                IpcRequest::OverwriteAnkiNote { note_id, draft } => {
+                    captured_srv.lock().unwrap().push((note_id, draft.clone()));
+                    IpcResponse::CardUpdated {
+                        target: "anki".to_string(),
+                        id: note_id,
+                        term: draft.term,
+                    }
+                }
+                other => IpcResponse::Error {
+                    message: format!("unexpected request: {other:?}"),
+                },
+            }),
+        )
+        .expect("start mock IPC server");
+
+        let backend = LookupBackend::new(IpcClient::new(server.local_addr().to_string()));
+        let mpv_state = MpvState {
+            media_path: Some("/anime/Full Metal Alchemist Episode 1.mkv".to_string()),
+            ..Default::default()
+        };
+        let clip = ClipExtractOptions {
+            start_sec: 120.0,
+            end_sec: 123.0,
+            image_format: MediaImageFormat::StillJpeg,
+            anim_fps: 12,
+            media_width: 640,
+            anim_max_duration_ms: 0,
+            record_audio: false,
+            record_image: false,
+        };
+
+        let status = backend
+            .overwrite_anki_note(555, None, "錬金術", "等価交換だ", &mpv_state, &clip)
+            .expect("overwrite_anki_note succeeds");
+        assert_eq!(status, "Overwrote 錬金術 in Anki");
+
+        let sent = captured.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, 555);
+        assert_eq!(sent[0].1.term, "錬金術");
+        assert_eq!(sent[0].1.sentence.as_deref(), Some("等価交換だ"));
+        assert_eq!(
+            sent[0].1.tags,
+            vec![
+                "mpv".to_string(),
+                "full_metal_alchemist_episode_1_02:00".to_string()
+            ]
+        );
     }
 }
