@@ -23,7 +23,7 @@ use yomichan_gpui::{
 use yomichan_ipc::UpdateLastCardTarget;
 use yomichan_rs::TermDictionaryEntry;
 
-use crate::config::{MediaImageFormat, SharedMpvConfig};
+use crate::config::{MediaImageFormat, PostMineSeekMode, SharedMpvConfig};
 use crate::media_mine::{ClipExtractOptions, LookupBackend};
 use crate::mpv_ipc::{MpvClient, MpvCommand, MpvState};
 use crate::sub_tracks::{SubtitleCue, load_subtitle_cues, merge_cues_in_range};
@@ -133,6 +133,13 @@ fn evaluate_preview_tick(
         PreviewTickAction::Stop
     } else {
         PreviewTickAction::Continue { saw_in_range }
+    }
+}
+
+fn post_mine_seek_target(mode: PostMineSeekMode, start_sec: f64, end_sec: f64) -> f64 {
+    match mode {
+        PostMineSeekMode::ClipEnd => end_sec,
+        PostMineSeekMode::RewindToStart => start_sec,
     }
 }
 
@@ -586,11 +593,17 @@ impl TrimPopupView {
         let term = self.term_search.read(cx).value(cx);
         let overwrite_note_id = self.overwrite_target.as_ref().map(|t| t.note_id);
         let backend = self.backend.clone();
+        let mpv_client = self.mpv_client.clone();
+        let post_mine_seek_mode = cfg.post_mine_seek_mode;
+        let mpv_connected =
+            self.request.mpv_state.connected || self.shared_mpv_state.borrow().connected;
         let mpv_state = self.request.mpv_state.clone();
         let entry_idx = self.request.entry_idx;
         let entry = self.request.entry.clone();
         let on_done = self.on_done.clone();
         let any_window = window.window_handle();
+        let seek_start = clip.start_sec;
+        let seek_end = clip.end_sec;
 
         cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let mut cx = cx.clone();
@@ -645,6 +658,11 @@ impl TrimPopupView {
 
                 match res {
                     Ok(status) => {
+                        if mpv_connected {
+                            let target =
+                                post_mine_seek_target(post_mine_seek_mode, seek_start, seek_end);
+                            mpv_client.send(MpvCommand::SeekAbsolute(target));
+                        }
                         if let Some(cb) = on_done {
                             cx.update(|cx| {
                                 cb(entry_idx, status, cx);
@@ -709,7 +727,21 @@ impl Render for TrimPopupView {
 mod tests {
     use std::time::Duration;
 
-    use super::{PreviewTickAction, evaluate_preview_tick};
+    use super::{
+        PostMineSeekMode, PreviewTickAction, evaluate_preview_tick, post_mine_seek_target,
+    };
+
+    #[test]
+    fn post_mine_seek_target_matches_mode() {
+        assert_eq!(
+            post_mine_seek_target(PostMineSeekMode::ClipEnd, 12.3, 15.8),
+            15.8
+        );
+        assert_eq!(
+            post_mine_seek_target(PostMineSeekMode::RewindToStart, 12.3, 15.8),
+            12.3
+        );
+    }
 
     #[test]
     fn preview_tick_stops_on_time_pos_and_waits_for_unwarmed_seek() {

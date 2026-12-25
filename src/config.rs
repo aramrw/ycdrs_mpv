@@ -17,6 +17,17 @@ pub enum TrimPopupMode {
     Never,
 }
 
+/// Where `mpv` should seek after successfully mining or updating a clip from the Trim & Preview popup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PostMineSeekMode {
+    /// Seek to the end of the recorded/trimmed clip so playback resumes after it.
+    #[default]
+    ClipEnd,
+    /// Rewind to the start of the recorded/trimmed clip.
+    RewindToStart,
+}
+
 /// Picture format generated for mined Anki cards.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -76,6 +87,7 @@ pub struct MpvConfig {
     #[serde(default = "default_true")]
     pub controls_visible: bool,
     pub trim_popup_mode: TrimPopupMode,
+    pub post_mine_seek_mode: PostMineSeekMode,
     #[serde(default = "default_keybind")]
     pub trim_popup_keybind: String,
     #[serde(default = "default_record_keybind")]
@@ -121,6 +133,7 @@ impl Default for MpvConfig {
             prefer_popup: false,
             controls_visible: true,
             trim_popup_mode: TrimPopupMode::Always,
+            post_mine_seek_mode: PostMineSeekMode::ClipEnd,
             trim_popup_keybind: default_keybind(),
             record_clip_keybind: default_record_keybind(),
             action_popup_keybind: default_action_keybind(),
@@ -382,8 +395,8 @@ pub fn key_up_matches_keybind_parts(key: &str, spec: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        MediaImageFormat, MpvConfig, SharedMpvConfig, TrimPopupMode, format_keybind_parts,
-        key_up_matches_keybind_parts, matches_keybind_parts,
+        MediaImageFormat, MpvConfig, PostMineSeekMode, SharedMpvConfig, TrimPopupMode,
+        format_keybind_parts, key_up_matches_keybind_parts, matches_keybind_parts,
     };
 
     #[test]
@@ -394,6 +407,7 @@ mod tests {
 
         let store = SharedMpvConfig::load_or_default(path.clone(), false);
         assert_eq!(store.get().trim_popup_mode, TrimPopupMode::Always);
+        assert_eq!(store.get().post_mine_seek_mode, PostMineSeekMode::ClipEnd);
         assert_eq!(store.get().trim_popup_keybind, "m");
         assert_eq!(store.get().record_clip_keybind, "r");
         assert_eq!(store.get().image_format, MediaImageFormat::StillJpeg);
@@ -401,6 +415,7 @@ mod tests {
 
         store.update(|c| {
             c.trim_popup_mode = TrimPopupMode::HotkeyOnly;
+            c.post_mine_seek_mode = PostMineSeekMode::RewindToStart;
             c.trim_popup_keybind = "cmd-shift-t".to_string();
             c.record_clip_keybind = "cmd-shift-r".to_string();
             c.image_format = MediaImageFormat::AnimatedWebp;
@@ -475,6 +490,7 @@ mod tests {
         let legacy_json = r#"{"auto_hover":false,"auto_pause":true}"#;
         let cfg: MpvConfig = serde_json::from_str(legacy_json).expect("parse legacy mpv config");
         assert_eq!(cfg.action_popup_keybind, "t");
+        assert_eq!(cfg.post_mine_seek_mode, PostMineSeekMode::ClipEnd);
         assert!(cfg.pause_on_action_popup);
         assert!(!cfg.auto_pin_action_popup);
     }

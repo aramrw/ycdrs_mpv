@@ -12,7 +12,7 @@ use gpui_kit::{
     div, px,
 };
 
-use crate::config::{MediaImageFormat, MpvConfig, TrimPopupMode};
+use crate::config::{MediaImageFormat, MpvConfig, PostMineSeekMode, TrimPopupMode};
 use crate::mpv_ipc::MpvCommand;
 
 use super::{ConfigWindowView, KeybindTarget};
@@ -278,6 +278,56 @@ pub(super) fn render_trim_section(
                         .text_xs()
                         .text_color(theme.muted_foreground)
                         .child("Press once to start recording, press again to stop and open the trim popup."),
+                ),
+        )
+        .child(
+            v_flex()
+                .gap_1()
+                .pt_1()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("After Mining, Seek Video To"),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1()
+                                .child(choice_btn(
+                                    "cfg-post-mine-end",
+                                    "Clip End",
+                                    cfg.post_mine_seek_mode == PostMineSeekMode::ClipEnd,
+                                    |this, _, cx| {
+                                        this.apply_update(cx, |c| {
+                                            c.post_mine_seek_mode = PostMineSeekMode::ClipEnd
+                                        })
+                                    },
+                                    cx,
+                                ))
+                                .child(choice_btn(
+                                    "cfg-post-mine-start",
+                                    "Rewind to Start",
+                                    cfg.post_mine_seek_mode == PostMineSeekMode::RewindToStart,
+                                    |this, _, cx| {
+                                        this.apply_update(cx, |c| {
+                                            c.post_mine_seek_mode = PostMineSeekMode::RewindToStart
+                                        })
+                                    },
+                                    cx,
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("Clip End continues after where the recording/clip ended; Rewind returns to the clip start."),
                 ),
         )
         .into_any_element()
